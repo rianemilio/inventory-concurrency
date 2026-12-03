@@ -8,10 +8,13 @@ from app.api.errors import register_exception_handlers
 from app.config import Settings
 from app.db.session import build_engine, build_sessionmaker
 from app.payment.gateway import FakePaymentGateway, PaymentGateway
+from app.stock import StockReserver, build_reserver
 
 
 def create_app(
-    settings: Settings | None = None, payment_gateway: PaymentGateway | None = None
+    settings: Settings | None = None,
+    payment_gateway: PaymentGateway | None = None,
+    stock_reserver: StockReserver | None = None,
 ) -> FastAPI:
     """Application factory. Tests pass their own Settings (e.g. the test database)
     and, when needed, a payment gateway that fails or records calls."""
@@ -29,6 +32,7 @@ def create_app(
     app.state.engine = engine
     app.state.sessionmaker = build_sessionmaker(engine)
     app.state.payment_gateway = payment_gateway or FakePaymentGateway()
+    app.state.stock_reserver = stock_reserver or build_reserver(settings.lock_strategy)
     register_exception_handlers(app)
     app.include_router(health.router)
     app.include_router(products.router)

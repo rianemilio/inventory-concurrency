@@ -5,9 +5,9 @@ from typing import Annotated
 from fastapi import APIRouter, status
 from pydantic import BaseModel, Field
 
-from app.api.deps import PaymentGatewayDep, SessionmakerDep
+from app.api.deps import OrderServiceDep
 from app.domain.enums import OrderStatus
-from app.services import orders as service
+from app.services.orders import OrderDetails, OrderLine
 
 router = APIRouter(prefix="/orders", tags=["orders"])
 
@@ -36,7 +36,7 @@ class OrderRead(BaseModel):
     total: Decimal
 
     @classmethod
-    def from_details(cls, details: service.OrderDetails) -> "OrderRead":
+    def from_details(cls, details: OrderDetails) -> "OrderRead":
         order = details.order
         return cls(
             id=order.id,
@@ -52,13 +52,11 @@ class OrderRead(BaseModel):
 
 
 @router.post("", status_code=status.HTTP_201_CREATED)
-async def create_order(
-    body: OrderCreate, sessionmaker: SessionmakerDep, gateway: PaymentGatewayDep
-) -> OrderRead:
-    lines = [service.OrderLine(i.product_id, i.quantity) for i in body.items]
-    return OrderRead.from_details(await service.place_order(sessionmaker, gateway, lines))
+async def create_order(body: OrderCreate, service: OrderServiceDep) -> OrderRead:
+    lines = [OrderLine(i.product_id, i.quantity) for i in body.items]
+    return OrderRead.from_details(await service.place_order(lines))
 
 
 @router.get("/{order_id}")
-async def get_order(order_id: int, sessionmaker: SessionmakerDep) -> OrderRead:
-    return OrderRead.from_details(await service.get_order(sessionmaker, order_id))
+async def get_order(order_id: int, service: OrderServiceDep) -> OrderRead:
+    return OrderRead.from_details(await service.get_order(order_id))
