@@ -12,3 +12,50 @@ class DuplicateSkuError(DomainError):
     def __init__(self, sku: str) -> None:
         super().__init__(f"A product with SKU '{sku}' already exists")
         self.sku = sku
+
+
+class InvalidOrderError(DomainError):
+    """The request itself is wrong (duplicates, unknown/inactive product, bad quantity).
+    Detected before anything is written."""
+
+
+class OrderNotFoundError(DomainError):
+    def __init__(self, order_id: int) -> None:
+        super().__init__(f"Order {order_id} not found")
+        self.order_id = order_id
+
+
+class OrderNotPendingError(DomainError):
+    """Tx2 found the order in a state other than PENDING (e.g. cancelled in the meantime)."""
+
+    def __init__(self, order_id: int, status: str | None) -> None:
+        super().__init__(f"Order {order_id} is not pending (status: {status})")
+        self.order_id = order_id
+        self.status = status
+
+
+class InsufficientStockError(DomainError):
+    def __init__(self, product_id: int, requested: int, available: int) -> None:
+        super().__init__(
+            f"Insufficient stock for product {product_id}: "
+            f"requested {requested}, available {available}"
+        )
+        self.product_id = product_id
+        self.requested = requested
+        self.available = available
+
+
+class PaymentFailedError(DomainError):
+    def __init__(self, reason: str) -> None:
+        super().__init__(f"Payment failed: {reason}")
+        self.reason = reason
+
+
+class OrderFailedError(DomainError):
+    """Raised after the order was recorded as FAILED (Tx3). Carries what the client needs."""
+
+    def __init__(self, order_id: int, reason: str, product_id: int | None = None) -> None:
+        super().__init__(reason)
+        self.order_id = order_id
+        self.reason = reason
+        self.product_id = product_id
