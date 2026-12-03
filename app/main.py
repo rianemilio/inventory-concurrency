@@ -3,13 +3,18 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 
-from app.api import health, products
+from app.api import health, orders, products
+from app.api.errors import register_exception_handlers
 from app.config import Settings
 from app.db.session import build_engine, build_sessionmaker
+from app.payment.gateway import FakePaymentGateway, PaymentGateway
 
 
-def create_app(settings: Settings | None = None) -> FastAPI:
-    """Application factory. Tests pass their own Settings (e.g. the test database)."""
+def create_app(
+    settings: Settings | None = None, payment_gateway: PaymentGateway | None = None
+) -> FastAPI:
+    """Application factory. Tests pass their own Settings (e.g. the test database)
+    and, when needed, a payment gateway that fails or records calls."""
     settings = settings or Settings()
     # Creating the engine does not open connections; they are opened lazily.
     engine = build_engine(settings)
@@ -23,6 +28,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.settings = settings
     app.state.engine = engine
     app.state.sessionmaker = build_sessionmaker(engine)
+    app.state.payment_gateway = payment_gateway or FakePaymentGateway()
+    register_exception_handlers(app)
     app.include_router(health.router)
     app.include_router(products.router)
+    app.include_router(orders.router)
     return app

@@ -1,0 +1,52 @@
+"""Single place where domain errors become HTTP responses."""
+
+from fastapi import FastAPI, Request, status
+from fastapi.responses import JSONResponse
+
+from app.domain.errors import (
+    DuplicateSkuError,
+    InvalidOrderError,
+    OrderFailedError,
+    OrderNotFoundError,
+    OrderNotPendingError,
+    ProductNotFoundError,
+)
+
+
+def _detail(code: int, exc: Exception) -> JSONResponse:
+    return JSONResponse(status_code=code, content={"detail": str(exc)})
+
+
+def register_exception_handlers(app: FastAPI) -> None:
+    @app.exception_handler(ProductNotFoundError)
+    async def product_not_found(_: Request, exc: ProductNotFoundError) -> JSONResponse:
+        return _detail(status.HTTP_404_NOT_FOUND, exc)
+
+    @app.exception_handler(OrderNotFoundError)
+    async def order_not_found(_: Request, exc: OrderNotFoundError) -> JSONResponse:
+        return _detail(status.HTTP_404_NOT_FOUND, exc)
+
+    @app.exception_handler(DuplicateSkuError)
+    async def duplicate_sku(_: Request, exc: DuplicateSkuError) -> JSONResponse:
+        return _detail(status.HTTP_409_CONFLICT, exc)
+
+    @app.exception_handler(OrderNotPendingError)
+    async def order_not_pending(_: Request, exc: OrderNotPendingError) -> JSONResponse:
+        return _detail(status.HTTP_409_CONFLICT, exc)
+
+    @app.exception_handler(InvalidOrderError)
+    async def invalid_order(_: Request, exc: InvalidOrderError) -> JSONResponse:
+        return _detail(status.HTTP_422_UNPROCESSABLE_CONTENT, exc)
+
+    @app.exception_handler(OrderFailedError)
+    async def order_failed(_: Request, exc: OrderFailedError) -> JSONResponse:
+        # 409: the request was valid but conflicts with the current state (stock/payment).
+        return JSONResponse(
+            status_code=status.HTTP_409_CONFLICT,
+            content={
+                "order_id": exc.order_id,
+                "status": "FAILED",
+                "reason": exc.reason,
+                "product_id": exc.product_id,
+            },
+        )
