@@ -59,3 +59,12 @@ class OrderFailedError(DomainError):
         self.order_id = order_id
         self.reason = reason
         self.product_id = product_id
+
+
+class OptimisticConflictError(DomainError):
+    """The optimistic UPDATE matched no row because another transaction changed the product
+    first, although stock is still enough. Retryable; if retries run out, the order FAILS."""
+
+    def __init__(self, product_id: int) -> None:
+        super().__init__(f"Concurrent update on product {product_id}")
+        self.product_id = product_id

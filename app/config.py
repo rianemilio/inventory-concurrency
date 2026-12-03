@@ -1,4 +1,8 @@
+from typing import Literal
+
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+type LockStrategy = Literal["pessimistic", "optimistic"]
 
 
 class Settings(BaseSettings):
@@ -11,3 +15,11 @@ class Settings(BaseSettings):
     # concurrent order, otherwise "simultaneous" requests just queue in the pool.
     db_pool_size: int = 10
     db_max_overflow: int = 10
+
+    # How stock is protected against concurrent orders (see app/stock/).
+    lock_strategy: LockStrategy = "pessimistic"
+    # Transient conflicts (version mismatch, deadlock, serialization failure) re-run the
+    # whole stock transaction: up to `max_retries` extra attempts, with exponential
+    # backoff (base delay doubles each time, capped) and full jitter.
+    max_retries: int = 20
+    retry_base_delay_ms: float = 5.0
