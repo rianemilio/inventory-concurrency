@@ -7,12 +7,13 @@ from sqlalchemy.ext.asyncio import create_async_engine
 
 from app.config import Settings
 from app.db.base import Base
+from app.domain import models as _models  # noqa: F401  # pyright: ignore[reportUnusedImport]
 
 config = context.config
 if config.config_file_name is not None:
     fileConfig(config.config_file_name)
 
-# Models must be imported before this line so autogenerate can see them.
+# Importing the models module registers the tables on Base.metadata (needed by autogenerate).
 target_metadata = Base.metadata
 
 
