@@ -4,6 +4,8 @@ from collections.abc import AsyncIterator
 import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import Settings
 from app.main import create_app
@@ -38,3 +40,19 @@ async def app(test_settings: Settings) -> AsyncIterator[FastAPI]:
 async def client(app: FastAPI) -> AsyncIterator[AsyncClient]:
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as c:
         yield c
+
+
+@pytest.fixture(autouse=True)
+async def clean_database(app: FastAPI) -> None:
+    """Every test starts from empty tables (ids restart too, so tests are order-independent)."""
+    async with app.state.engine.begin() as conn:
+        await conn.execute(
+            text("TRUNCATE stock_movements, order_items, orders, products RESTART IDENTITY CASCADE")
+        )
+
+
+@pytest.fixture
+async def session(app: FastAPI) -> AsyncIterator[AsyncSession]:
+    """A direct DB session, for asserting on rows the API does not expose."""
+    async with app.state.sessionmaker() as s:
+        yield s
