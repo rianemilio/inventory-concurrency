@@ -5,7 +5,7 @@ import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import text
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.config import Settings
 from app.main import create_app
@@ -56,3 +56,9 @@ async def session(app: FastAPI) -> AsyncIterator[AsyncSession]:
     """A direct DB session, for asserting on rows the API does not expose."""
     async with app.state.sessionmaker() as s:
         yield s
+
+
+@pytest.fixture
+def app_sessionmaker(app: FastAPI) -> async_sessionmaker[AsyncSession]:
+    """For tests that need extra, independent transactions next to `session`."""
+    return app.state.sessionmaker
