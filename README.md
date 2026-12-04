@@ -67,11 +67,11 @@ curl -X POST localhost:8000/orders -H 'content-type: application/json' \
 | `GET /products/{id}` | One product (inactive ones included) |
 | `PATCH /products/{id}` | Change `name`, `price`, `active`. Stock and SKU are rejected with `422` |
 | `DELETE /products/{id}` | Soft delete (`active = false`), idempotent |
-| `POST /products/{id}/restock` | Add incoming stock (`RESTOCK` movement) |
+| `POST /products/{id}/restock` | Add incoming stock (`RESTOCK` movement). Accepts an `Idempotency-Key` header, see [Idempotency](#idempotency) |
 | `GET /products/{id}/movements` | Stock ledger, newest first, paginated |
 | `POST /orders` | Place an order. `201` when confirmed; `409` with `order_id`, `status`, `reason`, `product_id` when it was recorded as `FAILED`; `422` for invalid requests. Accepts an `Idempotency-Key` header, see [Idempotency](#idempotency) |
 | `GET /orders/{id}` | Order with items (price snapshot) and total; a failed order also shows `failure_reason` and `failure_product_id` |
-| `POST /orders/{id}/cancel` | Cancel a `PENDING` or `CONFIRMED` order (stock is returned); `409` otherwise |
+| `POST /orders/{id}/cancel` | Cancel a `PENDING` or `CONFIRMED` order: the stock is returned and, for a `CONFIRMED` one, the payment is refunded (`502` if the provider fails, and nothing changes); `409` otherwise |
 
 ## How an order is processed
 
@@ -104,6 +104,19 @@ the customer tried, so the `PENDING` row is committed first (Tx1) and the failur
 written after Tx2's rollback (Tx3). The price snapshot (`unit_price`) keeps old orders
 intact when a product's price changes later.
 
+### Cancelling an order
+
+Cancelling takes the same first lock as Tx2 (the order row), so a cancellation racing the
+confirmation of the same order resolves cleanly either way. A `PENDING` order only changes
+status: nothing was reserved or charged. A `CONFIRMED` order gets its stock back and its payment
+refunded, in this order: lock the order, give the stock back, and call the payment provider
+**last**. Anything that can fail on our side has already happened and rolls back with no effect
+outside; if the refund itself fails, the whole cancellation rolls back, so the order stays
+`CONFIRMED` with its stock still reserved, the client gets a `502`, and cancelling again is safe.
+Both `charge` and `refund` are keyed by the order id, and the gateway contract requires them to be
+idempotent per order, so a refund repeated after an unknown outcome does not pay twice. The refund
+amount is the sum of the order's price snapshots, exactly what was charged.
+
 ### Idempotency
 
 A client that retries after a timeout must not create a second order. `POST /orders` accepts an
@@ -128,7 +141,15 @@ releases it, since the order is closed and nothing was reserved: the retry start
 Things to know: keys are global, because the project has no accounts, so clients should use
 random keys (a UUID). To try again after a failure, send a **new** key: a failure is the
 recorded answer for its key, even if stock comes back later. Keys are forgotten after
-`IDEMPOTENCY_TTL_HOURS` (24 by default). Only `POST /orders` is covered.
+`IDEMPOTENCY_TTL_HOURS` (24 by default).
+
+`POST /products/{id}/restock` takes the same header with a simpler contract: a repeated key does
+not add the stock again and returns the product as it is now (with `Idempotent-Replayed: true`);
+the same key with another product or quantity is a `422`. A restock creates no order, so its keys
+live in their own table and are scoped to the endpoint: the same string used for an order and for
+a restock does not collide. The key is inserted in the same transaction that adds the stock, so
+there is no "still running" case, and a restock that fails (unknown product, stock limit) rolls
+the key back with it and does not consume it.
 
 ### Orders left PENDING
 
@@ -194,6 +215,12 @@ erDiagram
         varchar key PK "chosen by the client"
         varchar request_hash "sha256 of the items"
         bigint order_id FK
+        timestamptz created_at
+    }
+    restock_idempotency_keys {
+        varchar key PK "chosen by the client"
+        varchar request_hash "sha256 of product and quantity"
+        bigint product_id "not a foreign key"
         timestamptz created_at
     }
 ```
@@ -411,13 +438,16 @@ These are deliberate scope cuts, not oversights:
   up other orders for the same products. A real system would reserve, release the locks,
   charge, and confirm or compensate. Also, a retry after the charge (deadlock or
   serialization failure) would charge again, and so would a Tx2 that dies after charging: the
-  charge itself needs an idempotency key (the order id would do), and nothing refunds it.
+  charge itself needs an idempotency key (the order id would do), and nothing refunds a charge
+  whose Tx2 died before confirming the order. The refund has the same limitation: it runs
+  under the order's row lock.
 - **Stuck orders are expired, not finished.** The reaper marks them `FAILED`; it never
   completes them, and it cannot refund a charge made by a Tx2 that then died (previous point).
-- **Idempotency covers `POST /orders` only.** A repeated restock adds the stock twice; a
-  repeated cancellation is a `409` (the order is already cancelled), which is safe. Keys are
-  global, since there are no accounts, and are forgotten after 24 hours.
-- **Cancelling does not refund the payment;** the gateway only has `charge`.
+- **Idempotency covers `POST /orders` and restock.** The other writes are safe to repeat on
+  their own: a repeated cancellation is a `409` (the order is already cancelled), a repeated
+  product creation a `409` on the unique SKU, a repeated `PATCH` or `DELETE` changes nothing
+  further. Keys are global per endpoint, since there are no accounts, and are forgotten after
+  24 hours.
 - **A single hot row is a throughput ceiling for every strategy:** they serialize on it
   (by waiting, or by retrying in the optimistic case). Sharding the stock of very hot products would be
   the next step.

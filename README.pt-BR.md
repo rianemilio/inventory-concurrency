@@ -67,11 +67,11 @@ curl -X POST localhost:8000/orders -H 'content-type: application/json' \
 | `GET /products/{id}` | Um produto (inclusive inativo) |
 | `PATCH /products/{id}` | Altera `name`, `price`, `active`. Estoque e SKU são rejeitados com `422` |
 | `DELETE /products/{id}` | Soft delete (`active = false`), idempotente |
-| `POST /products/{id}/restock` | Entrada de estoque (movimento `RESTOCK`) |
+| `POST /products/{id}/restock` | Entrada de estoque (movimento `RESTOCK`). Aceita o cabeçalho `Idempotency-Key`, veja [Idempotência](#idempotência) |
 | `GET /products/{id}/movements` | Ledger do estoque, do mais novo ao mais antigo, paginado |
 | `POST /orders` | Cria um pedido. `201` se confirmado; `409` com `order_id`, `status`, `reason`, `product_id` se foi registrado como `FAILED`; `422` para requisições inválidas. Aceita o cabeçalho `Idempotency-Key`, veja [Idempotência](#idempotência) |
 | `GET /orders/{id}` | Pedido com itens (preço congelado) e total; um pedido falho mostra também `failure_reason` e `failure_product_id` |
-| `POST /orders/{id}/cancel` | Cancela um pedido `PENDING` ou `CONFIRMED` (o estoque volta); `409` nos demais casos |
+| `POST /orders/{id}/cancel` | Cancela um pedido `PENDING` ou `CONFIRMED`: o estoque volta e, num `CONFIRMED`, o pagamento é estornado (`502` se o provedor falhar, e nada muda); `409` nos demais casos |
 
 ## Como um pedido é processado
 
@@ -104,6 +104,20 @@ cliente tentou, então a linha `PENDING` é commitada primeiro (Tx1) e a falha �
 depois do rollback da Tx2 (Tx3). O preço congelado (`unit_price`) mantém os pedidos antigos
 intactos quando o preço de um produto muda depois.
 
+### Cancelando um pedido
+
+O cancelamento pega o mesmo primeiro lock da Tx2 (a linha do pedido), então um cancelamento
+disputando com a confirmação do mesmo pedido se resolve bem nos dois sentidos. Um pedido
+`PENDING` só muda de status: nada foi reservado nem cobrado. Um pedido `CONFIRMED` tem o estoque
+devolvido e o pagamento estornado, nesta ordem: trava o pedido, devolve o estoque e chama o
+provedor de pagamento **por último**. Tudo o que pode falhar do nosso lado já aconteceu e é
+desfeito sem efeito externo; se o próprio estorno falha, o cancelamento inteiro é desfeito, então
+o pedido continua `CONFIRMED` com o estoque ainda reservado, o cliente recebe um `502`, e cancelar
+de novo é seguro. `charge` e `refund` usam o id do pedido como chave, e o contrato do gateway
+exige que sejam idempotentes por pedido, então um estorno repetido depois de um resultado
+desconhecido não paga duas vezes. O valor estornado é a soma dos preços congelados do pedido,
+exatamente o que foi cobrado.
+
 ### Idempotência
 
 Um cliente que tenta de novo depois de um timeout não pode criar um segundo pedido. O
@@ -129,8 +143,15 @@ retry recomeça do zero.
 O que vale saber: as chaves são globais, porque o projeto não tem contas, então os clientes
 devem usar chaves aleatórias (um UUID). Para tentar de novo depois de uma falha, envie uma
 chave **nova**: a falha é a resposta registrada para a sua chave, mesmo que o estoque volte
-depois. As chaves são esquecidas depois de `IDEMPOTENCY_TTL_HOURS` (24 por padrão). Só o
-`POST /orders` é coberto.
+depois. As chaves são esquecidas depois de `IDEMPOTENCY_TTL_HOURS` (24 por padrão).
+
+O `POST /products/{id}/restock` aceita o mesmo cabeçalho, com um contrato mais simples: uma chave
+repetida não soma o estoque de novo e devolve o produto como ele está agora (com
+`Idempotent-Replayed: true`); a mesma chave com outro produto ou outra quantidade dá `422`. Um
+restock não cria pedido, então as suas chaves ficam numa tabela própria e valem por endpoint: a
+mesma string usada num pedido e num restock não colide. A chave é inserida na mesma transação que
+soma o estoque, então não existe o caso "ainda rodando", e um restock que falha (produto
+desconhecido, limite de estoque) desfaz a chave junto e não a consome.
 
 ### Pedidos que ficaram PENDING
 
@@ -196,6 +217,12 @@ erDiagram
         varchar key PK "escolhida pelo cliente"
         varchar request_hash "sha256 dos itens"
         bigint order_id FK
+        timestamptz created_at
+    }
+    restock_idempotency_keys {
+        varchar key PK "escolhida pelo cliente"
+        varchar request_hash "sha256 do produto e da quantidade"
+        bigint product_id "não é chave estrangeira"
         timestamptz created_at
     }
 ```
@@ -417,14 +444,16 @@ São cortes de escopo deliberados, não descuidos:
   locks, cobraria e confirmaria ou compensaria. Além disso, um retry depois da cobrança
   (deadlock ou falha de serialização) cobraria de novo, e o mesmo vale para uma Tx2 que morre
   depois de cobrar: a própria cobrança precisa de uma chave de idempotência (o id do pedido
-  serviria), e nada a estorna.
+  serviria), e nada estorna uma cobrança cuja Tx2 morreu antes de confirmar o pedido. O estorno
+  tem a mesma limitação: roda sob o lock da linha do pedido.
 - **Pedidos presos são expirados, não terminados.** O reaper os marca `FAILED`; nunca os
   completa, e não consegue estornar uma cobrança feita por uma Tx2 que depois morreu (ponto
   anterior).
-- **A idempotência cobre só o `POST /orders`.** Um restock repetido soma o estoque duas
-  vezes; um cancelamento repetido é um `409` (o pedido já está cancelado), o que é seguro. As
-  chaves são globais, já que não há contas, e são esquecidas depois de 24 horas.
-- **Cancelar não estorna o pagamento;** o gateway só tem `charge`.
+- **A idempotência cobre o `POST /orders` e o restock.** As outras escritas são seguras de
+  repetir por si só: um cancelamento repetido é um `409` (o pedido já está cancelado), uma
+  criação repetida de produto é um `409` no SKU único, um `PATCH` ou `DELETE` repetido não muda
+  mais nada. As chaves são globais por endpoint, já que não há contas, e são esquecidas depois
+  de 24 horas.
 - **Uma única linha muito disputada é um teto de vazão para toda estratégia:** elas
   serializam nela (esperando, ou repetindo no caso da otimista). Fragmentar o estoque dos produtos
   muito disputados seria o próximo passo.
