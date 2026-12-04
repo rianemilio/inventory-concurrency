@@ -2,7 +2,7 @@
 
 API de gestão de estoque com foco em **concorrência e consistência**. O estoque nunca fica
 negativo, pedidos com vários itens são atômicos, toda alteração de estoque fica registrada
-num ledger auditável, e duas estratégias de lock (pessimista e otimista) podem ser comparadas
+num ledger auditável, e três estratégias de lock (pessimista, otimista e atômica) podem ser comparadas
 com os mesmos testes e o mesmo benchmark.
 
 English version: [README.md](README.md).
@@ -19,7 +19,7 @@ isso, como provar com testes de concorrência reais e quanto cada solução cust
 
 O repositório inclui o *próprio bug* como experimento de controle
 (`app/demo/naive.py`, não selecionável por `LOCK_STRATEGY`): o mesmo teste de concorrência
-que passa nas duas estratégias falha para a ingênua, porque ela confirma mais pedidos do que
+que passa nas três estratégias falha para a ingênua, porque ela confirma mais pedidos do que
 havia unidades.
 
 ## Início rápido
@@ -30,7 +30,7 @@ make up                  # API + bancos, roda as migrations (Docker ou Podman, d
 
 make install             # dependências de desenvolvimento (requer uv)
 make check               # lint + tipagem estrita + todos os testes (o que o CI roda)
-make bench               # compara as duas estratégias de lock na sua máquina
+make bench               # compara as três estratégias de lock na sua máquina
 ```
 
 Tudo precisa de um motor de contêineres para o PostgreSQL. O `make` usa `docker compose`
@@ -142,7 +142,7 @@ chave primária composta de `order_items` rejeita o mesmo produto duas vezes no 
 
 ## Estratégias de lock
 
-Escolha com `LOCK_STRATEGY=pessimistic|optimistic`. As duas implementam a mesma interface
+Escolha com `LOCK_STRATEGY=pessimistic|optimistic|atomic`. As três implementam a mesma interface
 `StockReserver` (`reserve`, `release`, `restock`) e passam nos mesmos testes.
 
 **Pessimista** (padrão): `SELECT ... FOR UPDATE` em todos os produtos do pedido, depois
@@ -165,42 +165,61 @@ separar falta real de estoque (falha de negócio, nunca repetida) de corrida per
 inteira é refeita depois de um backoff exponencial com jitter total, até `MAX_RETRIES`
 vezes).
 
+**Atômica**: confere e debita num único comando, sem leitura prévia e sem versão:
+
+```sql
+UPDATE products SET available_quantity = available_quantity - :q, version = version + 1
+WHERE id = :id AND available_quantity >= :q
+```
+
+Sob `READ COMMITTED`, um `UPDATE` concorrente da mesma linha espera o primeiro terminar e
+reavalia o `WHERE` contra a versão mais nova da linha já commitada. Como o teste "há estoque
+suficiente?" e o débito são o mesmo comando, nada pode se intrometer entre os dois, então
+nenhuma atualização se perde sem precisar de coluna de versão. Zero linhas atualizadas só
+pode significar que realmente não há estoque, então não há o que repetir. Ela foi acrescentada
+depois que as medições abaixo mostraram a estratégia baseada em versão desabando numa linha
+muito disputada.
+
 **Evitar deadlock:** a linha do pedido é sempre travada primeiro, depois os produtos em ordem
-crescente de id. Pedidos `(A, B)` e `(B, A)` fazem fila em vez de travar um ao outro (há um
+crescente de id (a atômica também atualiza as linhas nessa ordem). Pedidos `(A, B)` e `(B, A)` fazem fila em vez de travar um ao outro (há um
 teste com 100 deles ao mesmo tempo).
 
 ### Benchmark
 
-`make bench`: 100 pedidos simultâneos de uma unidade num único produto, mediana de 3
-execuções. Medido numa máquina de 8 núcleos com WSL2 e PostgreSQL 16 no Podman; trate os
-números absolutos como indicativos e as proporções como a parte interessante.
+`make bench`: 100 pedidos simultâneos de uma unidade num único produto, mediana de 7
+execuções (as contagens são da última execução). Medido numa máquina de 8 núcleos com WSL2 e
+PostgreSQL 16 no Podman; trate os números absolutos como indicativos e as proporções como a
+parte interessante.
 
 | Cenário | Estratégia | Tempo | Confirmados | Sem estoque | Contenção | Retries |
 |---|---|---|---|---|---|---|
-| 100 pedidos, estoque 10 | pessimista | 603 ms | 10 | 90 | 0 | 0 |
-| 100 pedidos, estoque 10 | otimista | 1191 ms | 10 | 90 | 0 | 175 |
-| 100 pedidos, estoque 100 | pessimista | 805 ms | 100 | 0 | 0 | 0 |
-| 100 pedidos, estoque 100 | otimista | 4163 ms | 100 | 0 | 0 | 803 |
+| 100 pedidos, estoque 10 | pessimista | 1191 ms | 10 | 90 | 0 | 0 |
+| 100 pedidos, estoque 10 | otimista | 2848 ms | 10 | 90 | 0 | 317 |
+| 100 pedidos, estoque 10 | atômica | 1518 ms | 10 | 90 | 0 | 0 |
+| 100 pedidos, estoque 100 | pessimista | 1800 ms | 100 | 0 | 0 | 0 |
+| 100 pedidos, estoque 100 | otimista | 9019 ms | 75 | 0 | 25 | 1409 |
+| 100 pedidos, estoque 100 | atômica | 1788 ms | 100 | 0 | 0 | 0 |
 
 O que tirar disso:
 
-- As duas estratégias vendem **exatamente** o estoque disponível. A correção não depende da
-  estratégia, só o custo.
-- Com **um produto muito disputado**, a pessimista ganha com folga: esperar na fila sai mais
-  barato do que refazer transações. Quando há estoque de sobra, todo pedido pode ter
-  sucesso, então todo perdedor da otimista tenta de novo (803 retries para 100 pedidos).
-- Esse último caso também é onde a otimista pode **falhar pedidos por contenção**: um pedido
-  pode perder mais corridas do que o limite de retries permite, e é registrado como `FAILED`
-  com um motivo que *não* é "estoque insuficiente". Não aconteceu na rodada acima e aconteceu
-  em uma anterior (3 de 100 pedidos), então varia. Isso cresce rápido com o número de pedidos
-  simultâneos: com 150 pedidos para 150 unidades e o `MAX_RETRIES=20` padrão, só 37 a 44
-  pedidos foram confirmados em seis rodadas (o estoque ficou consistente, mas cerca de 110
-  vendas se perderam). Subir `MAX_RETRIES` para 200 confirmou os 150, ao preço de uns 25 s
-  contra 2,2 s da pessimista. Num único produto muito disputado, a otimista ou perde pedidos
-  ou perde tempo; esse é o trade-off, não um bug.
+- As três estratégias mantêm o estoque e o ledger consistentes. O que muda é o custo e,
+  para a otimista, quantos pedidos ela perde.
+- **Pessimista e atômica se comportam de forma parecida** e nunca repetem: as duas só fazem
+  fila na linha. Com estoque de sobra empatam (1800 contra 1788 ms); com pouco estoque a
+  atômica foi uns 25% mais lenta aqui, o que não investiguei.
+- **A otimista é a exceção num único produto muito disputado.** Quando há estoque de sobra,
+  todo pedido pode ter sucesso, então todo perdedor tenta de novo (1409 retries para 100
+  pedidos), ela fica cinco vezes mais lenta e pode **falhar pedidos por contenção**: um
+  pedido perde mais corridas do que o limite de retries permite e é registrado como `FAILED`
+  com um motivo que *não* é "estoque insuficiente". Isso varia de rodada para rodada (25 de
+  100 aqui, 0 numa anterior) e cresce rápido com o número de pedidos simultâneos: com 150
+  pedidos para 150 unidades e o `MAX_RETRIES=20` padrão, só 37 a 44 pedidos foram
+  confirmados em seis rodadas (o estoque ficou consistente, mas cerca de 110 vendas se
+  perderam). Subir `MAX_RETRIES` para 200 confirmou os 150, ao preço de uns 25 s contra 2,2 s
+  da pessimista.
 - A otimista compensa quando os conflitos são **raros** (muitos produtos, poucos compradores
-  em cada): nenhum lock é segurado enquanto decide e quase todo `UPDATE` funciona de primeira. Este benchmark
-  mede de propósito o oposto, o caso mais difícil.
+  em cada): nenhum lock é segurado enquanto decide e quase todo `UPDATE` funciona de primeira.
+  Este benchmark mede de propósito o oposto, o caso mais difícil.
 
 ## Página de demonstração
 
@@ -213,12 +232,13 @@ ENABLE_DEMO=true make up         # ou: ENABLE_DEMO=true make run
 ```
 
 Escolha a estratégia, o estoque inicial e o número de pedidos simultâneos (padrão: 100
-pedidos para 10 unidades) e aperte **Run**, ou **Compare all three** para rodar as três em
+pedidos para 10 unidades) e aperte **Run**, ou **Compare all four** para rodar as quatro em
 sequência. Cada execução acrescenta uma linha com as contagens de confirmados e falhos, o
-tempo, os retries e um veredito. Com a pessimista e a otimista você obtém exatamente 10
-pedidos confirmados e um ledger consistente (tente 150 pedidos para 150 unidades para ver a
-otimista perder pedidos por contenção, sinalizado no veredito); com a **ingênua** você obtém bem mais de 10
-confirmados para 10 unidades, e o ledger deixa de explicar o estoque.
+tempo, os retries e um veredito. Com a pessimista, a otimista e a atômica você obtém
+exatamente 10 pedidos confirmados e um ledger consistente (tente 150 pedidos para 150
+unidades para ver a otimista perder pedidos por contenção, sinalizado no veredito, enquanto a
+atômica confirma todos); com a **ingênua** você obtém bem mais de 10 confirmados para 10
+unidades, e o ledger deixa de explicar o estoque.
 
 É só para demonstrações locais: fica desligada a menos que `ENABLE_DEMO=true`, roda uma
 rajada por vez, limita a rajada a 150 pedidos, e cada execução cria um produto temporário e
@@ -252,10 +272,11 @@ Então a perda é aritmética, não azar: é definida pelo orçamento de retries
 fila, não pelo estoque, e por isso o resultado quase não muda de uma rodada para outra. A
 pessimista também faz fila na linha, mas cada pedido passa pela fila uma vez e sai; a
 otimista passa até 21 vezes, quase sempre para ouvir que precisa tentar de novo. Subir
-`MAX_RETRIES` para 200 confirma os 150 (em uns 25 s). Para uma linha muito disputada, o
-mais adequado é um update condicional atômico que dispensa a versão
-(`SET qty = qty - :q WHERE id = :id AND qty >= :q`), que não é o que a estratégia baseada em
-versão deste projeto faz.
+`MAX_RETRIES` para 200 confirma os 150 (em uns 25 s).
+
+A estratégia atômica elimina a causa em vez de contorná-la: ela não tem versão em que perder
+a corrida, então com os mesmos 150 pedidos para 150 unidades confirma todos em uns 2,4 s e
+sem nenhum retry, como a pessimista (60 pedidos: 0,9 s, 100 pedidos: 1,5 s).
 
 ## Testes
 
@@ -268,7 +289,7 @@ make test-unit   # só os testes que não precisam de banco
 - `tests/integration`: a API HTTP e as restrições do banco contra um PostgreSQL de verdade.
 - `tests/concurrency`: pedidos realmente simultâneos com um pool de 120 conexões, para que
   cada pedido tenha a sua própria conexão:
-  - 100 pedidos para 10 unidades nas duas estratégias: exatamente 10 confirmados, 90 falhos
+  - 100 pedidos para 10 unidades nas três estratégias: exatamente 10 confirmados, 90 falhos
     por falta de estoque, nenhum `PENDING` sobrando, ledger igual ao estoque;
   - o reserver ingênuo como experimento de controle (ele vende a mais);
   - ordem de lock cruzada, cancelamento disputando com a confirmação do mesmo pedido,
@@ -284,7 +305,7 @@ Variáveis de ambiente (ou um arquivo `.env`, veja `.env.example`):
 |---|---|---|
 | `DATABASE_URL` | PostgreSQL local | URL async do SQLAlchemy |
 | `DB_POOL_SIZE`, `DB_MAX_OVERFLOW` | 10, 10 | Pool de conexões |
-| `LOCK_STRATEGY` | `pessimistic` | `pessimistic` ou `optimistic` |
+| `LOCK_STRATEGY` | `pessimistic` | `pessimistic`, `optimistic` ou `atomic` |
 | `MAX_RETRIES` | 20 | Tentativas extras depois de um conflito transitório |
 | `RETRY_BASE_DELAY_MS` | 5 | Base do backoff (dobra a cada retry, limitado a 250 ms) |
 | `LOG_LEVEL`, `LOG_FORMAT` | `INFO`, `json` | `json` ou `text` |
@@ -304,7 +325,7 @@ app/
   api/        camada HTTP: routers, tratamento central de erros, middleware, dependências
   domain/     modelos, enums, erros de domínio
   services/   OrderService (Tx1/Tx2/Tx3, cancelamento), StockService (restock, histórico), produtos
-  stock/      interface StockReserver, estratégias pessimista e otimista
+  stock/      interface StockReserver, estratégias pessimista, otimista e atômica
   payment/    interface PaymentGateway e uma implementação simulada
   demo/       runner de rajadas, a estratégia ingênua e a página de demonstração (ENABLE_DEMO)
   db/         engine e sessões, retry com backoff
@@ -327,8 +348,8 @@ São cortes de escopo deliberados, não descuidos:
 - **Sem idempotência em `POST /orders`:** um cliente que tenta de novo depois de um timeout
   cria um segundo pedido.
 - **Cancelar não estorna o pagamento;** o gateway só tem `charge`.
-- **Uma única linha muito disputada é um teto de vazão para as duas estratégias:** elas
-  serializam nela (uma esperando, a outra repetindo). Fragmentar o estoque dos produtos
+- **Uma única linha muito disputada é um teto de vazão para toda estratégia:** elas
+  serializam nela (esperando, ou repetindo no caso da otimista). Fragmentar o estoque dos produtos
   muito disputados seria o próximo passo.
 - **A otimista pode falhar pedidos por contenção** depois de esgotar os retries (veja o
   benchmark).

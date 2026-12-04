@@ -2,7 +2,7 @@
 
 Inventory management API focused on **concurrency and consistency**. Stock never goes
 negative, multi-item orders are atomic, every stock change is recorded in an auditable
-ledger, and two locking strategies (pessimistic and optimistic) can be compared with the
+ledger, and three locking strategies (pessimistic, optimistic and atomic) can be compared with the
 same tests and the same benchmark.
 
 Portuguese version: [README.pt-BR.md](README.pt-BR.md).
@@ -20,7 +20,7 @@ solution costs.
 
 The repository includes the *bug itself* as a control experiment
 (`app/demo/naive.py`, not selectable through `LOCK_STRATEGY`): the same concurrency test
-that passes for both strategies fails for the naive one by confirming more orders than
+that passes for all three strategies fails for the naive one by confirming more orders than
 there were units.
 
 ## Quick start
@@ -31,7 +31,7 @@ make up                  # API + databases, runs migrations (Docker or Podman, a
 
 make install             # local dev dependencies (requires uv)
 make check               # lint + strict typing + all tests (what CI runs)
-make bench               # compare the two lock strategies on your machine
+make bench               # compare the three lock strategies on your machine
 ```
 
 Everything needs a container engine for PostgreSQL. `make` uses `docker compose` when
@@ -143,7 +143,7 @@ in one order.
 
 ## Locking strategies
 
-Select with `LOCK_STRATEGY=pessimistic|optimistic`. Both implement the same
+Select with `LOCK_STRATEGY=pessimistic|optimistic|atomic`. All three implement the same
 `StockReserver` interface (`reserve`, `release`, `restock`) and pass the same tests.
 
 **Pessimistic** (default): `SELECT ... FOR UPDATE` on every product of the order, then
@@ -165,39 +165,55 @@ up in PostgreSQL even here; see the next section.) The code re-reads to tell
 a real shortage (business failure, never retried) from a lost race (the whole Tx2 is
 re-run after an exponential backoff with full jitter, up to `MAX_RETRIES` times).
 
+**Atomic**: check and debit in a single statement, with no read first and no version:
+
+```sql
+UPDATE products SET available_quantity = available_quantity - :q, version = version + 1
+WHERE id = :id AND available_quantity >= :q
+```
+
+Under `READ COMMITTED` a concurrent `UPDATE` of the same row waits for the first one to finish
+and then re-evaluates its `WHERE` against the newest committed row. Because the "is there
+enough?" test and the debit are the same statement, nothing can slip in between them, so no
+update can be lost without any version column. Zero rows updated can only mean there is really
+not enough stock, so there is nothing to retry. It was added after the measurements below
+showed the version-based strategy collapsing on a hot row.
+
 **Deadlock avoidance:** the order row is always locked first, then products in ascending
-id order. Orders `(A, B)` and `(B, A)` therefore queue instead of deadlocking (there is a
+id order (the atomic strategy updates rows in that order too). Orders `(A, B)` and `(B, A)` therefore queue instead of deadlocking (there is a
 test with 100 of them at once).
 
 ### Benchmark
 
-`make bench`: 100 simultaneous orders of one unit on a single product, median of 3 runs.
-Measured on an 8-core WSL2 machine with PostgreSQL 16 in Podman; take the absolute numbers
-as indicative and the ratios as the interesting part.
+`make bench`: 100 simultaneous orders of one unit on a single product, median of 7 runs
+(the counts are from the last run). Measured on an 8-core WSL2 machine with PostgreSQL 16 in
+Podman; take the absolute numbers as indicative and the ratios as the interesting part.
 
 | Scenario | Strategy | Time | Confirmed | No stock | Contention | Retries |
 |---|---|---|---|---|---|---|
-| 100 orders, stock 10 | pessimistic | 603 ms | 10 | 90 | 0 | 0 |
-| 100 orders, stock 10 | optimistic | 1191 ms | 10 | 90 | 0 | 175 |
-| 100 orders, stock 100 | pessimistic | 805 ms | 100 | 0 | 0 | 0 |
-| 100 orders, stock 100 | optimistic | 4163 ms | 100 | 0 | 0 | 803 |
+| 100 orders, stock 10 | pessimistic | 1191 ms | 10 | 90 | 0 | 0 |
+| 100 orders, stock 10 | optimistic | 2848 ms | 10 | 90 | 0 | 317 |
+| 100 orders, stock 10 | atomic | 1518 ms | 10 | 90 | 0 | 0 |
+| 100 orders, stock 100 | pessimistic | 1800 ms | 100 | 0 | 0 | 0 |
+| 100 orders, stock 100 | optimistic | 9019 ms | 75 | 0 | 25 | 1409 |
+| 100 orders, stock 100 | atomic | 1788 ms | 100 | 0 | 0 | 0 |
 
 What to take from it:
 
-- Both strategies sell **exactly** the available stock. Correctness does not depend on the
-  strategy, only the cost does.
-- With **one hot product**, pessimistic wins clearly: waiting in line is cheaper than
-  redoing transactions. When there is plenty of stock, every order can succeed, so every
-  optimistic loser retries (803 retries for 100 orders).
-- That last case is also where optimistic can **fail orders by contention**: an order can
-  lose more races than the retry limit allows, and is recorded as `FAILED` with a reason
-  that is *not* "insufficient stock". It did not happen in the run above and it did in an
-  earlier one (3 of 100 orders), so it varies. It grows quickly with the number of
-  simultaneous orders: with 150 orders for 150 units and the default `MAX_RETRIES=20`, only
-  37 to 44 orders were confirmed in six runs (the stock stayed consistent, but about 110
-  sales were lost). Raising `MAX_RETRIES` to 200 confirmed all 150, at the price of about
-  25 s against 2.2 s for the pessimistic strategy. On one hot product, optimistic either
-  loses orders or loses time; that is the trade-off, not a bug.
+- All three strategies keep the stock and the ledger consistent. What differs is the cost
+  and, for the optimistic one, how many orders it loses.
+- **Pessimistic and atomic perform alike** and never retry: both just queue on the row.
+  With plenty of stock they tie (1800 against 1788 ms); with scarce stock the atomic one was
+  about 25% slower here, which I have not investigated.
+- **Optimistic is the outlier on one hot product.** Every order can succeed when stock is
+  plentiful, so every loser retries (1409 retries for 100 orders), it is five times slower,
+  and it can **fail orders by contention**: an order loses more races than the retry limit
+  allows and is recorded as `FAILED` with a reason that is *not* "insufficient stock". That
+  varies from run to run (25 of 100 here, 0 in an earlier run) and grows quickly with the
+  number of simultaneous orders: with 150 orders for 150 units and the default
+  `MAX_RETRIES=20`, only 37 to 44 orders were confirmed in six runs (the stock stayed
+  consistent, but about 110 sales were lost). Raising `MAX_RETRIES` to 200 confirmed all 150,
+  at the price of about 25 s against 2.2 s for the pessimistic strategy.
 - Optimistic pays off when conflicts are **rare** (many products, few buyers each): no lock
   is held while deciding, and almost every `UPDATE` succeeds on the first try. This benchmark
   deliberately measures the opposite, the hardest case.
@@ -213,12 +229,13 @@ ENABLE_DEMO=true make up         # or: ENABLE_DEMO=true make run
 ```
 
 Pick a strategy, the initial stock and the number of simultaneous orders (default: 100
-orders for 10 units), and press **Run**, or **Compare all three** to run them one after the
+orders for 10 units), and press **Run**, or **Compare all four** to run them one after the
 other. Each run appends a row with the confirmed and failed counts, the time, the retries
-and a verdict. With the pessimistic and optimistic strategies you get exactly 10 confirmed
+and a verdict. With the pessimistic, optimistic and atomic strategies you get exactly 10 confirmed
 orders and a consistent ledger (try 150 orders for 150 units to see the optimistic strategy
-lose orders to contention, flagged in the verdict); with the **naive** one you get far more than 10 confirmed
-orders for 10 units, and the ledger no longer explains the stock.
+lose orders to contention, flagged in the verdict, while the atomic one confirms all of them);
+with the **naive** one you get far more than 10 confirmed orders for 10 units, and the ledger
+no longer explains the stock.
 
 It is meant for local demonstrations only: it is off unless `ENABLE_DEMO=true`, runs one
 burst at a time, caps a burst at 150 orders, and each run creates a temporary product and
@@ -252,10 +269,11 @@ So the loss is arithmetic, not bad luck: it is set by the retry budget and the l
 queue, not by the stock, which is why the result barely changes from run to run. The
 pessimistic strategy also queues on the row, but each order passes through the queue once
 and leaves; the optimistic one passes through it up to 21 times, mostly to be told to retry.
-Raising `MAX_RETRIES` to 200 confirms all 150 (in about 25 s). For a hot row the better fit is
-an atomic conditional update that needs no version at all
-(`SET qty = qty - :q WHERE id = :id AND qty >= :q`), which is not what this project's
-version-based strategy does.
+Raising `MAX_RETRIES` to 200 confirms all 150 (in about 25 s).
+
+The atomic strategy removes the cause instead of tuning around it: it has no version to lose
+a race on, so with the same 150 orders for 150 units it confirms all of them in about 2.4 s
+with zero retries, like the pessimistic one (60 orders: 0.9 s, 100 orders: 1.5 s).
 
 ## Tests
 
@@ -268,7 +286,7 @@ make test-unit   # only tests that need no database
 - `tests/integration`: the HTTP API and the database constraints against real PostgreSQL.
 - `tests/concurrency`: real simultaneous orders with a 120-connection pool, so that every
   order holds its own connection:
-  - 100 orders for 10 units on both strategies: exactly 10 confirmed, 90 failed for lack of
+  - 100 orders for 10 units on all three strategies: exactly 10 confirmed, 90 failed for lack of
     stock, nothing left `PENDING`, ledger equal to stock;
   - the naive reserver as a control experiment (it oversells);
   - crossed lock order, cancel racing the confirmation of the same order, restock racing
@@ -283,7 +301,7 @@ Environment variables (or a `.env` file, see `.env.example`):
 |---|---|---|
 | `DATABASE_URL` | local PostgreSQL | SQLAlchemy async URL |
 | `DB_POOL_SIZE`, `DB_MAX_OVERFLOW` | 10, 10 | Connection pool |
-| `LOCK_STRATEGY` | `pessimistic` | `pessimistic` or `optimistic` |
+| `LOCK_STRATEGY` | `pessimistic` | `pessimistic`, `optimistic` or `atomic` |
 | `MAX_RETRIES` | 20 | Extra attempts after a transient conflict |
 | `RETRY_BASE_DELAY_MS` | 5 | Backoff base (doubles each retry, capped at 250 ms) |
 | `LOG_LEVEL`, `LOG_FORMAT` | `INFO`, `json` | `json` or `text` |
@@ -304,7 +322,7 @@ app/
   api/        HTTP layer: routers, central error handling, middleware, dependencies
   domain/     models, enums, domain errors
   services/   OrderService (Tx1/Tx2/Tx3, cancel), StockService (restock, history), products
-  stock/      StockReserver interface, pessimistic and optimistic strategies
+  stock/      StockReserver interface, pessimistic, optimistic and atomic strategies
   payment/    PaymentGateway interface and a fake implementation
   demo/       burst runner, the naive strategy and the demo page (ENABLE_DEMO)
   db/         engine and sessions, retry with backoff
@@ -326,8 +344,8 @@ These are deliberate scope cuts, not oversights:
 - **No idempotency on `POST /orders`:** a client that retries after a timeout creates a
   second order.
 - **Cancelling does not refund the payment;** the gateway only has `charge`.
-- **A single hot row is a throughput ceiling for both strategies:** they serialize on it
-  (one by waiting, the other by retrying). Sharding the stock of very hot products would be
+- **A single hot row is a throughput ceiling for every strategy:** they serialize on it
+  (by waiting, or by retrying in the optimistic case). Sharding the stock of very hot products would be
   the next step.
 - **Optimistic can fail orders by contention** after exhausting its retries (see the
   benchmark).
