@@ -351,3 +351,7 @@ These are deliberate scope cuts, not oversights:
   benchmark).
 - No authentication, rate limiting, cache or read replicas; one PostgreSQL instance with
   `READ COMMITTED` isolation and explicit locks.
+
+## License
+
+MIT, see [LICENSE](LICENSE).

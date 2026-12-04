@@ -355,3 +355,7 @@ São cortes de escopo deliberados, não descuidos:
   benchmark).
 - Sem autenticação, rate limiting, cache ou réplicas de leitura; uma instância de PostgreSQL
   com isolamento `READ COMMITTED` e locks explícitos.
+
+## Licença
+
+MIT, veja [LICENSE](LICENSE).
