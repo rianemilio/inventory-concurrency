@@ -13,7 +13,9 @@ from app.domain.errors import (
     InsufficientStockError,
     OptimisticConflictError,
     ProductNotFoundError,
+    StockLimitExceededError,
 )
+from app.domain.limits import MAX_INT32
 from app.domain.models import Order, OrderItem, Product, StockMovement
 from app.services.products import create_product
 from app.stock import build_reserver
@@ -149,6 +151,39 @@ async def test_restock_of_unknown_product_raises(
     with pytest.raises(ProductNotFoundError):
         async with session.begin():
             await build_reserver(strategy).restock(session, 999, 5)
+
+
+@pytest.mark.parametrize("strategy", STRATEGIES)
+async def test_restock_that_would_overflow_the_integer_column_is_refused(
+    session: AsyncSession, strategy: LockStrategy
+) -> None:
+    _, (a,) = await _setup(session, MAX_INT32 - 2)
+
+    with pytest.raises(StockLimitExceededError) as raised:
+        async with session.begin():
+            await build_reserver(strategy).restock(session, a, 3)
+
+    assert raised.value.product_id == a
+    assert await _state(session, a) == (MAX_INT32 - 2, 0)  # nothing changed
+    await session.rollback()  # end the read transaction _state left open
+    async with session.begin():
+        await build_reserver(strategy).restock(session, a, 2)  # exactly up to the limit is fine
+    assert await _state(session, a) == (MAX_INT32, 1)
+
+
+@pytest.mark.parametrize("strategy", STRATEGIES)
+async def test_release_that_would_overflow_the_integer_column_is_refused(
+    session: AsyncSession, strategy: LockStrategy
+) -> None:
+    """A cancellation gives units back; if the product was restocked to the limit in the
+    meantime, there is no room left. It must fail cleanly, not with a database error."""
+    order_id, (a,) = await _setup(session, MAX_INT32 - 1)
+
+    with pytest.raises(StockLimitExceededError):
+        async with session.begin():
+            await build_reserver(strategy).release(session, order_id, _items(order_id, {a: 5}))
+
+    assert await _state(session, a) == (MAX_INT32 - 1, 0)
 
 
 async def test_optimistic_detects_a_concurrent_change_as_conflict(

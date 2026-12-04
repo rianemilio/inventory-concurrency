@@ -12,6 +12,7 @@ from app.domain.errors import (
     OrderNotFoundError,
     OrderNotPendingError,
     ProductNotFoundError,
+    StockLimitExceededError,
 )
 
 
@@ -43,6 +44,10 @@ def register_exception_handlers(app: FastAPI) -> None:
     @app.exception_handler(InvalidOrderError)
     async def invalid_order(_: Request, exc: InvalidOrderError) -> JSONResponse:
         return _detail(status.HTTP_422_UNPROCESSABLE_CONTENT, exc)
+
+    @app.exception_handler(StockLimitExceededError)
+    async def stock_limit_exceeded(_: Request, exc: StockLimitExceededError) -> JSONResponse:
+        return _detail(status.HTTP_409_CONFLICT, exc)
 
     @app.exception_handler(RequestValidationError)
     async def invalid_request(_: Request, exc: RequestValidationError) -> JSONResponse:

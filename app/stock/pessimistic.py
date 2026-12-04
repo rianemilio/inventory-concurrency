@@ -4,7 +4,12 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.domain.enums import MovementReason
-from app.domain.errors import InsufficientStockError, ProductNotFoundError
+from app.domain.errors import (
+    InsufficientStockError,
+    ProductNotFoundError,
+    StockLimitExceededError,
+)
+from app.domain.limits import MAX_INT32
 from app.domain.models import OrderItem, Product, StockMovement
 
 
@@ -42,6 +47,7 @@ class PessimisticStockReserver:
         products = await _lock_products(session, items)
         for item in items:
             product = products[item.product_id]
+            _check_room(product, item.quantity)
             product.available_quantity += item.quantity
             product.version += 1
             session.add(
@@ -62,11 +68,17 @@ class PessimisticStockReserver:
         )
         if product is None:
             raise ProductNotFoundError(product_id)
+        _check_room(product, quantity)
         product.available_quantity += quantity
         product.version += 1
         session.add(
             StockMovement(product_id=product_id, delta=quantity, reason=MovementReason.RESTOCK)
         )
+
+
+def _check_room(product: Product, quantity: int) -> None:
+    if product.available_quantity + quantity > MAX_INT32:
+        raise StockLimitExceededError(product.id)
 
 
 async def _lock_products(session: AsyncSession, items: Sequence[OrderItem]) -> dict[int, Product]:

@@ -77,3 +77,13 @@ class OrderNotCancellableError(DomainError):
         super().__init__(f"Order {order_id} cannot be cancelled (status: {status})")
         self.order_id = order_id
         self.status = status
+
+
+class StockLimitExceededError(DomainError):
+    """Adding stock would overflow the INTEGER column that holds it."""
+
+    def __init__(self, product_id: int) -> None:
+        super().__init__(
+            f"Stock for product {product_id} would exceed the maximum quantity a product can hold"
+        )
+        self.product_id = product_id

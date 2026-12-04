@@ -4,12 +4,16 @@ Found by throwing odd inputs at the running API: ids past BIGINT, quantities pas
 NUL characters in text and a restock whose sum overflows all used to return 500.
 """
 
+from collections.abc import AsyncIterator
 from typing import Any
 
 import pytest
-from httpx import AsyncClient
+from httpx import ASGITransport, AsyncClient
 
+from app.config import LockStrategy, Settings
 from app.domain.limits import MAX_BIGINT, MAX_INT32
+from app.main import create_app
+from tests.integration.conftest import TEST_DATABASE_URL
 
 PAST_BIGINT = MAX_BIGINT + 1
 PAST_INT32 = MAX_INT32 + 1
@@ -136,3 +140,30 @@ async def test_unicode_text_is_stored_as_is(client: AsyncClient) -> None:
 
     assert response.status_code == 201
     assert (response.json()["sku"], response.json()["name"]) == ("ÇÃO-✓", "caneca 🍵")
+
+
+@pytest.fixture(params=["pessimistic", "optimistic"])
+async def strategy_client(request: pytest.FixtureRequest) -> AsyncIterator[AsyncClient]:
+    strategy: LockStrategy = request.param
+    app = create_app(Settings(database_url=TEST_DATABASE_URL, lock_strategy=strategy))
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as c:
+        yield c
+    await app.state.engine.dispose()
+
+
+async def test_a_restock_that_would_overflow_the_column_is_409_and_changes_nothing(
+    strategy_client: AsyncClient,
+) -> None:
+    """The sum cannot be validated at the edge: it depends on the current stock."""
+    product_id = await _product(strategy_client, stock=5)
+
+    response = await strategy_client.post(
+        f"/products/{product_id}/restock", json={"quantity": MAX_INT32}
+    )
+
+    assert response.status_code == 409
+    assert "maximum quantity" in response.json()["detail"]
+    product = (await strategy_client.get(f"/products/{product_id}")).json()
+    assert (product["available_quantity"], product["version"]) == (5, 0)
+    movements = (await strategy_client.get(f"/products/{product_id}/movements")).json()
+    assert [m["reason"] for m in movements] == ["INITIAL"]  # no RESTOCK was written
