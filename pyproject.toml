@@ -43,7 +43,7 @@ select = [
 ]
 
 [tool.pyright]
-include = ["app", "tests", "migrations"]
+include = ["app", "tests", "migrations", "scripts"]
 pythonVersion = "3.12"
 typeCheckingMode = "strict"
 venvPath = "."

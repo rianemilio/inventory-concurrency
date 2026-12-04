@@ -2,7 +2,7 @@
 COMPOSE ?= $(shell command -v docker >/dev/null 2>&1 && echo "docker compose" || echo "podman-compose")
 TEST_DATABASE_URL ?= postgresql+asyncpg://estoque:estoque@localhost:5433/estoque_test
 
-.PHONY: install up down run migrate test test-unit lint format typecheck check
+.PHONY: install up down run migrate test test-unit bench lint format typecheck check
 
 install: ## Install all dependencies (including dev)
 	uv sync
@@ -27,6 +27,14 @@ test: ## Run all tests (starts db_test and migrates it first)
 	done
 	DATABASE_URL=$(TEST_DATABASE_URL) uv run alembic upgrade head
 	TEST_DATABASE_URL=$(TEST_DATABASE_URL) uv run pytest
+
+bench: ## Compare pessimistic vs optimistic locking under concurrent orders
+	$(COMPOSE) up -d db_test
+	@echo "Waiting for db_test..."; for i in $$(seq 1 30); do \
+		$(COMPOSE) exec -T db_test pg_isready -U estoque -d estoque_test >/dev/null 2>&1 && break; sleep 1; \
+	done
+	DATABASE_URL=$(TEST_DATABASE_URL) uv run alembic upgrade head
+	BENCH_DATABASE_URL=$(TEST_DATABASE_URL) uv run python -m scripts.bench
 
 test-unit: ## Run only tests that do not need a database
 	uv run pytest -m "not integration"
