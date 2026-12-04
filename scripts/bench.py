@@ -10,6 +10,7 @@ The measurement itself lives in app/demo/runner.py, shared with the demo page.
 
 import argparse
 import asyncio
+import logging
 import os
 import statistics
 
@@ -17,7 +18,7 @@ from app.config import Settings
 from app.demo.runner import DemoStrategy, run_demo
 
 DEFAULT_URL = "postgresql+asyncpg://estoque:estoque@localhost:5433/estoque_test"
-STRATEGIES: tuple[DemoStrategy, ...] = ("pessimistic", "optimistic")
+STRATEGIES: tuple[DemoStrategy, ...] = ("pessimistic", "optimistic", "atomic")
 
 
 async def main() -> None:
@@ -26,6 +27,9 @@ async def main() -> None:
     parser.add_argument("--runs", type=int, default=3, help="runs per scenario (median shown)")
     args = parser.parse_args()
 
+    # No handler is configured here, so Python would print every WARNING (one "order failed"
+    # per rejected order) to the terminal and bury the table. Retries are still counted.
+    logging.getLogger("app").setLevel(logging.ERROR)
     settings = Settings(database_url=os.environ.get("BENCH_DATABASE_URL", DEFAULT_URL))
     scenarios = {
         f"scarce ({args.orders} orders, stock 10)": 10,

@@ -27,7 +27,7 @@ from app.services.orders import OrderLine, OrderService
 from app.services.products import create_product
 from app.stock import StockReserver, build_reserver
 
-type DemoStrategy = Literal["pessimistic", "optimistic", "naive"]
+type DemoStrategy = Literal["pessimistic", "optimistic", "atomic", "naive"]
 
 RETRY_LOGGER = "app.db.retry"
 

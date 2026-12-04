@@ -43,9 +43,11 @@ async def test_the_page_is_served_when_enabled(demo_client: AsyncClient) -> None
     assert response.headers["content-type"].startswith("text/html")
     assert "Concurrency demo" in response.text
     assert "/demo/run" in response.text
+    for strategy in ("pessimistic", "optimistic", "atomic", "naive"):
+        assert f'value="{strategy}"' in response.text  # every strategy is selectable
 
 
-@pytest.mark.parametrize("strategy", ["pessimistic", "optimistic"])
+@pytest.mark.parametrize("strategy", ["pessimistic", "optimistic", "atomic"])
 async def test_safe_strategies_sell_exactly_the_stock(
     demo_client: AsyncClient, strategy: str
 ) -> None:
@@ -63,7 +65,7 @@ async def test_safe_strategies_sell_exactly_the_stock(
     assert body["invariant_ok"] is True
     assert body["oversold"] is False
     assert body["seconds"] > 0
-    if strategy == "pessimistic":
+    if strategy != "optimistic":
         assert body["retries"] == 0  # orders queue on the row lock instead of colliding
 
 
