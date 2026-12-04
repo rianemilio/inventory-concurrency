@@ -10,6 +10,13 @@ Portuguese version: [README.pt-BR.md](README.pt-BR.md).
 **Stack:** Python 3.12, FastAPI, SQLAlchemy 2.0 (async), asyncpg, PostgreSQL 16, Alembic,
 pytest, Ruff, Pyright (strict).
 
+![The demo page running the four strategies: 150 simultaneous orders for 100 units](docs/demo.png)
+
+*The demo page (see [Demo page](#demo-page)): 150 simultaneous orders for 100 units, one run per
+strategy. The naive one oversells by 50, the optimistic one loses 118 orders to contention, and
+the pessimistic and atomic ones sell exactly 100. One run on one machine: the times and the
+optimistic counts vary.*
+
 ## The problem
 
 A hundred customers click "buy" on the last ten units at the same time. A naive

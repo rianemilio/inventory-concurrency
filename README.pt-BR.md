@@ -10,6 +10,13 @@ English version: [README.md](README.md).
 **Stack:** Python 3.12, FastAPI, SQLAlchemy 2.0 (async), asyncpg, PostgreSQL 16, Alembic,
 pytest, Ruff, Pyright (strict).
 
+![A página de demonstração rodando as quatro estratégias: 150 pedidos simultâneos para 100 unidades](docs/demo.png)
+
+*A página de demonstração (veja [Página de demonstração](#página-de-demonstração)): 150 pedidos
+simultâneos para 100 unidades, uma rodada por estratégia. A ingênua vende 50 a mais, a otimista
+perde 118 pedidos por contenção, e a pessimista e a atômica vendem exatamente 100. Uma rodada
+numa máquina: os tempos e as contagens da otimista variam.*
+
 ## O problema
 
 Cem clientes clicam em "comprar" nas últimas dez unidades ao mesmo tempo. Uma implementação
