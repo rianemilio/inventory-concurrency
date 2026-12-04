@@ -113,3 +113,10 @@ async def test_each_retry_is_logged(caplog: pytest.LogCaptureFixture) -> None:
     assert len(messages) == 2
     assert "retry 1/20" in messages[0]
     assert "OptimisticConflictError" in messages[0]
+
+
+def test_sqlstate_is_read_from_both_driver_attribute_names() -> None:
+    class _Psycopg(Exception):
+        pgcode = "40001"
+
+    assert is_retryable(DBAPIError("stmt", {}, _Psycopg()))
