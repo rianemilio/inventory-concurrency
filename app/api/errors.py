@@ -13,6 +13,7 @@ from app.domain.errors import (
     OrderNotFoundError,
     OrderNotPendingError,
     ProductNotFoundError,
+    RefundFailedError,
     RequestInProgressError,
     StockLimitExceededError,
 )
@@ -60,6 +61,11 @@ def register_exception_handlers(app: FastAPI) -> None:
         return JSONResponse(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, content={"detail": errors}
         )
+
+    @app.exception_handler(RefundFailedError)
+    async def refund_failed(_: Request, exc: RefundFailedError) -> JSONResponse:
+        # The provider failed, not the request: the order is untouched and can be cancelled again.
+        return _detail(status.HTTP_502_BAD_GATEWAY, exc)
 
     @app.exception_handler(IdempotencyKeyReusedError)
     async def idempotency_key_reused(_: Request, exc: IdempotencyKeyReusedError) -> JSONResponse:

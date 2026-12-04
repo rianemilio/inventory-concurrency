@@ -110,3 +110,12 @@ class RequestInProgressError(DomainError):
     def __init__(self, order_id: int | None = None) -> None:
         super().__init__("A request with this Idempotency-Key is still being processed")
         self.order_id = order_id
+
+
+class RefundFailedError(DomainError):
+    """The payment provider did not refund. The cancellation is rolled back: the order stays
+    CONFIRMED and its stock stays reserved, so it can simply be cancelled again later."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(f"Refund failed: {reason}")
+        self.reason = reason

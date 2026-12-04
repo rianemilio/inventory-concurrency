@@ -1,10 +1,17 @@
+from collections.abc import Generator
+from contextlib import contextmanager
+from decimal import Decimal
+
+from fastapi import FastAPI
 from httpx import AsyncClient, Response
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.domain.enums import MovementReason, OrderStatus
 from app.domain.models import StockMovement
+from app.payment.gateway import PaymentGateway
 from tests.support.db import insert_order
+from tests.support.gateways import RecordingPaymentGateway, RefundDownGateway
 
 
 async def _product(client: AsyncClient, sku: str, stock: int = 10) -> int:
@@ -130,3 +137,100 @@ async def test_order_status_is_visible_after_cancellation(
     await _cancel(client, order_id)
 
     assert (await client.get(f"/orders/{order_id}")).json()["status"] == "CANCELLED"
+
+
+@contextmanager
+def _gateway(app: FastAPI, gateway: PaymentGateway) -> Generator[None]:
+    original = app.state.payment_gateway
+    app.state.payment_gateway = gateway
+    try:
+        yield
+    finally:
+        app.state.payment_gateway = original
+
+
+async def test_cancelling_a_confirmed_order_refunds_what_was_charged(
+    app: FastAPI, client: AsyncClient
+) -> None:
+    a = await _product(client, "A", 10)
+    b = await _product(client, "B", 10)
+    gateway = RecordingPaymentGateway()
+
+    with _gateway(app, gateway):
+        order_id = (await _order(client, (a, 3), (b, 2))).json()["id"]
+        response = await _cancel(client, order_id)
+
+    assert response.status_code == 200
+    assert gateway.charges == [(order_id, Decimal("50.00"))]
+    assert gateway.refunds == [(order_id, Decimal("50.00"))]  # exactly what was charged
+
+
+async def test_cancelling_a_pending_order_refunds_nothing_because_nothing_was_charged(
+    app: FastAPI,
+    client: AsyncClient,
+    app_sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    a = await _product(client, "A", 10)
+    order_id = await insert_order(app_sessionmaker, [(a, 4)])
+    gateway = RecordingPaymentGateway()
+
+    with _gateway(app, gateway):
+        response = await _cancel(client, order_id)
+
+    assert response.status_code == 200
+    assert gateway.refunds == []
+
+
+async def test_a_failed_refund_rolls_the_cancellation_back_and_can_be_retried(
+    app: FastAPI, client: AsyncClient, session: AsyncSession
+) -> None:
+    a = await _product(client, "A", 10)
+    order_id = (await _order(client, (a, 4))).json()["id"]
+
+    with _gateway(app, RefundDownGateway()):
+        failed = await _cancel(client, order_id)
+
+    assert failed.status_code == 502
+    assert "Refund failed" in failed.json()["detail"]
+    # Nothing was done: the order is still CONFIRMED and its stock is still reserved.
+    assert (await client.get(f"/orders/{order_id}")).json()["status"] == "CONFIRMED"
+    assert (await client.get(f"/products/{a}")).json()["available_quantity"] == 6
+    assert (
+        await session.scalars(
+            select(StockMovement).where(StockMovement.reason == MovementReason.CANCELLATION)
+        )
+    ).all() == []
+
+    gateway = RecordingPaymentGateway()
+    with _gateway(app, gateway):  # the provider is back
+        retry = await _cancel(client, order_id)
+
+    assert retry.status_code == 200
+    assert retry.json()["status"] == "CANCELLED"
+    assert (await client.get(f"/products/{a}")).json()["available_quantity"] == 10
+    assert gateway.refunds == [(order_id, Decimal("40.00"))]
+
+
+async def test_cancelling_twice_refunds_only_once(app: FastAPI, client: AsyncClient) -> None:
+    a = await _product(client, "A", 10)
+    gateway = RecordingPaymentGateway()
+
+    with _gateway(app, gateway):
+        order_id = (await _order(client, (a, 2))).json()["id"]
+        first = await _cancel(client, order_id)
+        second = await _cancel(client, order_id)
+
+    assert (first.status_code, second.status_code) == (200, 409)
+    assert len(gateway.refunds) == 1
+
+
+async def test_a_failed_order_has_nothing_to_refund(app: FastAPI, client: AsyncClient) -> None:
+    a = await _product(client, "A", 1)
+    gateway = RecordingPaymentGateway()
+
+    with _gateway(app, gateway):
+        failed = (await _order(client, (a, 5))).json()
+        response = await _cancel(client, failed["order_id"])
+
+    assert response.status_code == 409  # FAILED orders are final
+    assert gateway.refunds == []

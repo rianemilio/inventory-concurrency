@@ -286,9 +286,17 @@ class OrderService:
             if order.status not in (OrderStatus.PENDING, OrderStatus.CONFIRMED):
                 raise OrderNotCancellableError(order_id, order.status)
             if order.status == OrderStatus.CONFIRMED:
-                await self._reserver.release(
-                    session, order_id, await _load_items(session, order_id)
-                )
+                items = await _load_items(session, order_id)
+                await self._reserver.release(session, order_id, items)
+                # The external call goes last. Anything that can fail on our side (such as the
+                # stock limit) has already happened and would roll back with no effect outside;
+                # and if the refund itself fails, the whole cancellation rolls back, so the
+                # order stays CONFIRMED and can be cancelled again. Should the commit fail
+                # after the refund went through, the retry refunds again: the gateway is
+                # idempotent per order.
+                total = sum((i.unit_price * i.quantity for i in items), Decimal("0.00"))
+                await self._gateway.refund(order_id, total)
+                logger.info("payment refunded", extra={"amount": str(total)})
             order.status = OrderStatus.CANCELLED
 
     async def _mark_failed(self, order_id: int, reason: str, product_id: int | None = None) -> None:
