@@ -188,9 +188,14 @@ What to take from it:
   redoing transactions. When there is plenty of stock, every order can succeed, so every
   optimistic loser retries (803 retries for 100 orders).
 - That last case is also where optimistic can **fail orders by contention**: an order can
-  lose more races than the retry limit allows. It did not happen in the run above, but it
-  did in an earlier one (3 of 100 orders, recorded as `FAILED` with a reason that is *not*
-  "insufficient stock"). The number varies from run to run.
+  lose more races than the retry limit allows, and is recorded as `FAILED` with a reason
+  that is *not* "insufficient stock". It did not happen in the run above and it did in an
+  earlier one (3 of 100 orders), so it varies. It grows quickly with the number of
+  simultaneous orders: with 150 orders for 150 units and the default `MAX_RETRIES=20`, only
+  37 to 44 orders were confirmed in six runs (the stock stayed consistent, but about 110
+  sales were lost). Raising `MAX_RETRIES` to 200 confirmed all 150, at the price of about
+  25 s against 2.2 s for the pessimistic strategy. On one hot product, optimistic either
+  loses orders or loses time; that is the trade-off, not a bug.
 - Optimistic pays off when conflicts are **rare** (many products, few buyers each): no
   locks are held, and almost every `UPDATE` succeeds on the first try. This benchmark
   deliberately measures the opposite, the hardest case.
@@ -209,7 +214,8 @@ Pick a strategy, the initial stock and the number of simultaneous orders (defaul
 orders for 10 units), and press **Run**, or **Compare all three** to run them one after the
 other. Each run appends a row with the confirmed and failed counts, the time, the retries
 and a verdict. With the pessimistic and optimistic strategies you get exactly 10 confirmed
-orders and a consistent ledger; with the **naive** one you get far more than 10 confirmed
+orders and a consistent ledger (try 150 orders for 150 units to see the optimistic strategy
+lose orders to contention, flagged in the verdict); with the **naive** one you get far more than 10 confirmed
 orders for 10 units, and the ledger no longer explains the stock.
 
 It is meant for local demonstrations only: it is off unless `ENABLE_DEMO=true`, runs one

@@ -188,9 +188,14 @@ O que tirar disso:
   barato do que refazer transações. Quando há estoque de sobra, todo pedido pode ter
   sucesso, então todo perdedor da otimista tenta de novo (803 retries para 100 pedidos).
 - Esse último caso também é onde a otimista pode **falhar pedidos por contenção**: um pedido
-  pode perder mais corridas do que o limite de retries permite. Não aconteceu na rodada
-  acima, mas aconteceu em uma anterior (3 de 100 pedidos, registrados como `FAILED` com um
-  motivo que *não* é "estoque insuficiente"). O número varia de rodada para rodada.
+  pode perder mais corridas do que o limite de retries permite, e é registrado como `FAILED`
+  com um motivo que *não* é "estoque insuficiente". Não aconteceu na rodada acima e aconteceu
+  em uma anterior (3 de 100 pedidos), então varia. Isso cresce rápido com o número de pedidos
+  simultâneos: com 150 pedidos para 150 unidades e o `MAX_RETRIES=20` padrão, só 37 a 44
+  pedidos foram confirmados em seis rodadas (o estoque ficou consistente, mas cerca de 110
+  vendas se perderam). Subir `MAX_RETRIES` para 200 confirmou os 150, ao preço de uns 25 s
+  contra 2,2 s da pessimista. Num único produto muito disputado, a otimista ou perde pedidos
+  ou perde tempo; esse é o trade-off, não um bug.
 - A otimista compensa quando os conflitos são **raros** (muitos produtos, poucos compradores
   em cada): nenhum lock é segurado e quase todo `UPDATE` funciona de primeira. Este benchmark
   mede de propósito o oposto, o caso mais difícil.
@@ -209,7 +214,8 @@ Escolha a estratégia, o estoque inicial e o número de pedidos simultâneos (pa
 pedidos para 10 unidades) e aperte **Run**, ou **Compare all three** para rodar as três em
 sequência. Cada execução acrescenta uma linha com as contagens de confirmados e falhos, o
 tempo, os retries e um veredito. Com a pessimista e a otimista você obtém exatamente 10
-pedidos confirmados e um ledger consistente; com a **ingênua** você obtém bem mais de 10
+pedidos confirmados e um ledger consistente (tente 150 pedidos para 150 unidades para ver a
+otimista perder pedidos por contenção, sinalizado no veredito); com a **ingênua** você obtém bem mais de 10
 confirmados para 10 unidades, e o ledger deixa de explicar o estoque.
 
 É só para demonstrações locais: fica desligada a menos que `ENABLE_DEMO=true`, roda uma
