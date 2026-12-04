@@ -7,6 +7,7 @@ from app.domain.errors import (
     DuplicateSkuError,
     InvalidOrderError,
     OrderFailedError,
+    OrderNotCancellableError,
     OrderNotFoundError,
     OrderNotPendingError,
     ProductNotFoundError,
@@ -32,6 +33,10 @@ def register_exception_handlers(app: FastAPI) -> None:
 
     @app.exception_handler(OrderNotPendingError)
     async def order_not_pending(_: Request, exc: OrderNotPendingError) -> JSONResponse:
+        return _detail(status.HTTP_409_CONFLICT, exc)
+
+    @app.exception_handler(OrderNotCancellableError)
+    async def order_not_cancellable(_: Request, exc: OrderNotCancellableError) -> JSONResponse:
         return _detail(status.HTTP_409_CONFLICT, exc)
 
     @app.exception_handler(InvalidOrderError)

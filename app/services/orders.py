@@ -28,6 +28,7 @@ from app.domain.errors import (
     InvalidOrderError,
     OptimisticConflictError,
     OrderFailedError,
+    OrderNotCancellableError,
     OrderNotFoundError,
     OrderNotPendingError,
     PaymentFailedError,
@@ -103,6 +104,11 @@ class OrderService:
             raise
         return await self.get_order(order_id)
 
+    async def cancel_order(self, order_id: int) -> OrderDetails:
+        """PENDING: only the status changes. CONFIRMED: the stock goes back as well."""
+        await retry_async(lambda: self._cancel(order_id), self._retry)
+        return await self.get_order(order_id)
+
     async def get_order(self, order_id: int) -> OrderDetails:
         async with self._sessionmaker() as session:
             order = await session.get(Order, order_id)
@@ -156,6 +162,27 @@ class OrderService:
             # Known limitation: the charge runs while row locks are held (see README).
             await self._gateway.charge(order_id, total)
             order.status = OrderStatus.CONFIRMED
+
+    async def _cancel(self, order_id: int) -> None:
+        async with self._sessionmaker() as session, session.begin():
+            # Same first lock as Tx2. If a confirmation of this order is running, we wait for
+            # it and then see CONFIRMED (and give the stock back); if we win, Tx2 will see
+            # CANCELLED and abort. Either way the order ends up in a consistent state.
+            order = await session.scalar(
+                select(Order)
+                .where(Order.id == order_id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+            if order is None:
+                raise OrderNotFoundError(order_id)
+            if order.status not in (OrderStatus.PENDING, OrderStatus.CONFIRMED):
+                raise OrderNotCancellableError(order_id, order.status)
+            if order.status == OrderStatus.CONFIRMED:
+                await self._reserver.release(
+                    session, order_id, await _load_items(session, order_id)
+                )
+            order.status = OrderStatus.CANCELLED
 
     async def _mark_failed(self, order_id: int, reason: str) -> None:
         """Tx3. The status guard means we never overwrite an order that is no longer PENDING."""

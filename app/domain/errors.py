@@ -68,3 +68,12 @@ class OptimisticConflictError(DomainError):
     def __init__(self, product_id: int) -> None:
         super().__init__(f"Concurrent update on product {product_id}")
         self.product_id = product_id
+
+
+class OrderNotCancellableError(DomainError):
+    """Only PENDING and CONFIRMED orders can be cancelled; CANCELLED and FAILED are final."""
+
+    def __init__(self, order_id: int, status: str) -> None:
+        super().__init__(f"Order {order_id} cannot be cancelled (status: {status})")
+        self.order_id = order_id
+        self.status = status

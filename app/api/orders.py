@@ -60,3 +60,8 @@ async def create_order(body: OrderCreate, service: OrderServiceDep) -> OrderRead
 @router.get("/{order_id}")
 async def get_order(order_id: int, service: OrderServiceDep) -> OrderRead:
     return OrderRead.from_details(await service.get_order(order_id))
+
+
+@router.post("/{order_id}/cancel")
+async def cancel_order(order_id: int, service: OrderServiceDep) -> OrderRead:
+    return OrderRead.from_details(await service.cancel_order(order_id))
