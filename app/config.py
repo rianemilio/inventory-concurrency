@@ -26,3 +26,7 @@ class Settings(BaseSettings):
 
     log_level: str = "INFO"
     log_format: Literal["json", "text"] = "json"
+
+    # Serves the /demo page and POST /demo/run, which fires hundreds of concurrent
+    # transactions on demand. Off by default: only meant for local demonstrations.
+    enable_demo: bool = False
