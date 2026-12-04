@@ -25,3 +25,7 @@ class StockReserver(Protocol):
     ) -> None:
         """Give the order's stock back (cancellation of a CONFIRMED order)."""
         ...
+
+    async def restock(self, session: AsyncSession, product_id: int, quantity: int) -> None:
+        """Add incoming stock (a RESTOCK movement, no order). Raises ProductNotFoundError."""
+        ...

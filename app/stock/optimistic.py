@@ -5,7 +5,11 @@ from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.domain.enums import MovementReason
-from app.domain.errors import InsufficientStockError, OptimisticConflictError
+from app.domain.errors import (
+    InsufficientStockError,
+    OptimisticConflictError,
+    ProductNotFoundError,
+)
 from app.domain.models import OrderItem, Product, StockMovement
 
 
@@ -88,6 +92,23 @@ class OptimisticStockReserver:
                     order_id=order_id,
                 )
             )
+
+    async def restock(self, session: AsyncSession, product_id: int, quantity: int) -> None:
+        # Same reasoning as release: an atomic increment cannot lose an update.
+        updated = await session.scalar(
+            update(Product)
+            .where(Product.id == product_id)
+            .values(
+                available_quantity=Product.available_quantity + quantity,
+                version=Product.version + 1,
+            )
+            .returning(Product.id)
+        )
+        if updated is None:
+            raise ProductNotFoundError(product_id)
+        session.add(
+            StockMovement(product_id=product_id, delta=quantity, reason=MovementReason.RESTOCK)
+        )
 
 
 async def _read(session: AsyncSession, product_id: int) -> _Snapshot:

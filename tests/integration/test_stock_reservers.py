@@ -9,7 +9,11 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 import app.stock.optimistic as optimistic_module
 from app.config import LockStrategy
 from app.domain.enums import MovementReason, OrderStatus
-from app.domain.errors import InsufficientStockError, OptimisticConflictError
+from app.domain.errors import (
+    InsufficientStockError,
+    OptimisticConflictError,
+    ProductNotFoundError,
+)
 from app.domain.models import Order, OrderItem, Product, StockMovement
 from app.services.products import create_product
 from app.stock import build_reserver
@@ -118,6 +122,33 @@ async def test_release_restores_stock_and_records_cancellation(
         )
     ).all()
     assert [(m.product_id, m.delta) for m in movements] == [(a, 4), (b, 2)]
+
+
+@pytest.mark.parametrize("strategy", STRATEGIES)
+async def test_restock_adds_stock_bumps_version_and_records_movement(
+    session: AsyncSession, strategy: LockStrategy
+) -> None:
+    _, (a,) = await _setup(session, 3)
+
+    async with session.begin():
+        await build_reserver(strategy).restock(session, a, 7)
+
+    assert await _state(session, a) == (10, 1)
+    movement = (
+        await session.scalars(
+            select(StockMovement).where(StockMovement.reason == MovementReason.RESTOCK)
+        )
+    ).one()
+    assert (movement.product_id, movement.delta, movement.order_id) == (a, 7, None)
+
+
+@pytest.mark.parametrize("strategy", STRATEGIES)
+async def test_restock_of_unknown_product_raises(
+    session: AsyncSession, strategy: LockStrategy
+) -> None:
+    with pytest.raises(ProductNotFoundError):
+        async with session.begin():
+            await build_reserver(strategy).restock(session, 999, 5)
 
 
 async def test_optimistic_detects_a_concurrent_change_as_conflict(

@@ -48,3 +48,6 @@ class NaiveStockReserver:
         self, session: AsyncSession, order_id: int, items: Sequence[OrderItem]
     ) -> None:
         raise NotImplementedError("the naive reserver only exists to demonstrate overselling")
+
+    async def restock(self, session: AsyncSession, product_id: int, quantity: int) -> None:
+        raise NotImplementedError("the naive reserver only exists to demonstrate overselling")

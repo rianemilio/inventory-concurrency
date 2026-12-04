@@ -4,7 +4,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.domain.enums import MovementReason
-from app.domain.errors import InsufficientStockError
+from app.domain.errors import InsufficientStockError, ProductNotFoundError
 from app.domain.models import OrderItem, Product, StockMovement
 
 
@@ -53,6 +53,21 @@ class PessimisticStockReserver:
                 )
             )
 
+    async def restock(self, session: AsyncSession, product_id: int, quantity: int) -> None:
+        product = await session.scalar(
+            select(Product)
+            .where(Product.id == product_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        if product is None:
+            raise ProductNotFoundError(product_id)
+        product.available_quantity += quantity
+        product.version += 1
+        session.add(
+            StockMovement(product_id=product_id, delta=quantity, reason=MovementReason.RESTOCK)
+        )
+
 
 async def _lock_products(session: AsyncSession, items: Sequence[OrderItem]) -> dict[int, Product]:
     query = (
@@ -60,5 +75,8 @@ async def _lock_products(session: AsyncSession, items: Sequence[OrderItem]) -> d
         .where(Product.id.in_([i.product_id for i in items]))
         .order_by(Product.id)
         .with_for_update()
+        # The locked read must overwrite any copy already in the identity map: the row may
+        # have changed since this session first loaded it.
+        .execution_options(populate_existing=True)
     )
     return {p.id: p for p in await session.scalars(query)}
