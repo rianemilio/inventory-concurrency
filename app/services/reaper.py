@@ -8,6 +8,8 @@ No stock has to be given back: stock is only taken inside Tx2, in the same trans
 confirms the order, so a PENDING order never reserved anything.
 """
 
+import asyncio
+import contextlib
 import logging
 from datetime import timedelta
 
@@ -66,3 +68,33 @@ async def expire_stuck_orders(
         with bind_order(order_id):
             logger.warning("order expired", extra={"pending_for_s": older_than.total_seconds()})
     return ids
+
+
+async def run_reaper(
+    sessionmaker: async_sessionmaker[AsyncSession],
+    *,
+    interval: float,
+    pending_timeout: timedelta,
+    stop: asyncio.Event,
+) -> None:
+    """Expire stuck orders every `interval` seconds until `stop` is set.
+
+    A failed pass (database briefly unreachable) is logged and the loop carries on: a
+    background task that dies silently is worse than one that retries. Setting `stop` wakes
+    it at once instead of waiting out the interval, so shutdown is immediate."""
+    logger.info(
+        "reaper started",
+        extra={"interval_s": interval, "pending_timeout_s": pending_timeout.total_seconds()},
+    )
+    while not stop.is_set():
+        try:
+            # More than one batch may be waiting (for instance after an outage): drain them.
+            while not stop.is_set():
+                expired = await expire_stuck_orders(sessionmaker, older_than=pending_timeout)
+                if len(expired) < BATCH_SIZE:
+                    break
+        except Exception:
+            logger.exception("reaper pass failed")
+        with contextlib.suppress(TimeoutError):  # the interval elapsed: run another pass
+            await asyncio.wait_for(stop.wait(), timeout=interval)
+    logger.info("reaper stopped")

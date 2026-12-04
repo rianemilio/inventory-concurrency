@@ -14,6 +14,9 @@ services:
       DB_MAX_OVERFLOW: ${DB_MAX_OVERFLOW:-10}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
       LOG_FORMAT: ${LOG_FORMAT:-json}
+      REAPER_ENABLED: ${REAPER_ENABLED:-true}
+      REAPER_INTERVAL_SECONDS: ${REAPER_INTERVAL_SECONDS:-60}
+      PENDING_TIMEOUT_SECONDS: ${PENDING_TIMEOUT_SECONDS:-300}
       ENABLE_DEMO: ${ENABLE_DEMO:-false}
     # Same check as the Dockerfile's HEALTHCHECK, repeated here because Podman ignores that
     # one for OCI-format images, while compose healthchecks work on both engines.

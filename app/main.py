@@ -2,6 +2,7 @@ import asyncio
 import logging
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
+from datetime import timedelta
 
 from fastapi import FastAPI
 
@@ -13,6 +14,7 @@ from app.db.session import build_engine, build_sessionmaker
 from app.demo import router as demo
 from app.logging import configure_logging
 from app.payment.gateway import FakePaymentGateway, PaymentGateway
+from app.services.reaper import run_reaper
 from app.stock import StockReserver, build_reserver
 
 
@@ -29,8 +31,22 @@ def create_app(
     engine = build_engine(settings)
 
     @asynccontextmanager
-    async def lifespan(_app: FastAPI) -> AsyncGenerator[None]:
+    async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
+        stop_reaper = asyncio.Event()
+        app.state.reaper_task = None
+        if settings.reaper_enabled:
+            app.state.reaper_task = asyncio.create_task(
+                run_reaper(
+                    app.state.sessionmaker,
+                    interval=settings.reaper_interval_seconds,
+                    pending_timeout=timedelta(seconds=settings.pending_timeout_seconds),
+                    stop=stop_reaper,
+                )
+            )
         yield
+        stop_reaper.set()  # wakes the reaper at once; it finishes the pass it is in
+        if app.state.reaper_task is not None:
+            await app.state.reaper_task
         await engine.dispose()
 
     app = FastAPI(title="Estoque", version="0.1.0", lifespan=lifespan)
