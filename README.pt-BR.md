@@ -1,5 +1,7 @@
 # Estoque
 
+[![CI](https://github.com/rianemilio/inventory-concurrency/actions/workflows/ci.yml/badge.svg)](https://github.com/rianemilio/inventory-concurrency/actions/workflows/ci.yml)
+
 API de gestão de estoque com foco em **concorrência e consistência**. O estoque nunca fica
 negativo, pedidos com vários itens são atômicos, toda alteração de estoque fica registrada
 num ledger auditável, e três estratégias de lock (pessimista, otimista e atômica) podem ser comparadas

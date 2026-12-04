@@ -1,5 +1,7 @@
 # Estoque
 
+[![CI](https://github.com/rianemilio/inventory-concurrency/actions/workflows/ci.yml/badge.svg)](https://github.com/rianemilio/inventory-concurrency/actions/workflows/ci.yml)
+
 Inventory management API focused on **concurrency and consistency**. Stock never goes
 negative, multi-item orders are atomic, every stock change is recorded in an auditable
 ledger, and three locking strategies (pessimistic, optimistic and atomic) can be compared with the
