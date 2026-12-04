@@ -6,12 +6,14 @@ from fastapi.responses import JSONResponse
 
 from app.domain.errors import (
     DuplicateSkuError,
+    IdempotencyKeyReusedError,
     InvalidOrderError,
     OrderFailedError,
     OrderNotCancellableError,
     OrderNotFoundError,
     OrderNotPendingError,
     ProductNotFoundError,
+    RequestInProgressError,
     StockLimitExceededError,
 )
 
@@ -59,6 +61,19 @@ def register_exception_handlers(app: FastAPI) -> None:
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, content={"detail": errors}
         )
 
+    @app.exception_handler(IdempotencyKeyReusedError)
+    async def idempotency_key_reused(_: Request, exc: IdempotencyKeyReusedError) -> JSONResponse:
+        return _detail(status.HTTP_422_UNPROCESSABLE_CONTENT, exc)
+
+    @app.exception_handler(RequestInProgressError)
+    async def request_in_progress(_: Request, exc: RequestInProgressError) -> JSONResponse:
+        # The first request is still running: the client should come back in a moment.
+        return JSONResponse(
+            status_code=status.HTTP_409_CONFLICT,
+            content={"detail": str(exc)},
+            headers={"Retry-After": "1"},
+        )
+
     @app.exception_handler(OrderFailedError)
     async def order_failed(_: Request, exc: OrderFailedError) -> JSONResponse:
         # 409: the request was valid but conflicts with the current state (stock/payment).
@@ -70,4 +85,5 @@ def register_exception_handlers(app: FastAPI) -> None:
                 "reason": exc.reason,
                 "product_id": exc.product_id,
             },
+            headers={"Idempotent-Replayed": "true"} if exc.replayed else None,
         )

@@ -37,3 +37,5 @@ class Settings(BaseSettings):
     reaper_enabled: bool = True
     reaper_interval_seconds: float = Field(default=60, gt=0)
     pending_timeout_seconds: float = Field(default=300, gt=0)
+    # How long an Idempotency-Key is remembered. After that the same key starts a new order.
+    idempotency_ttl_hours: float = Field(default=24, gt=0)

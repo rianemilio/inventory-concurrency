@@ -13,11 +13,11 @@ import contextlib
 import logging
 from datetime import timedelta
 
-from sqlalchemy import func, select, update
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.domain.enums import OrderStatus
-from app.domain.models import Order
+from app.domain.models import IdempotencyKey, Order
 from app.logging import bind_order
 
 logger = logging.getLogger(__name__)
@@ -70,12 +70,28 @@ async def expire_stuck_orders(
     return ids
 
 
+async def purge_idempotency_keys(
+    sessionmaker: async_sessionmaker[AsyncSession], *, older_than: timedelta
+) -> int:
+    """Forget keys older than `older_than`; return how many. A key outlives the order it
+    points to by design, so that a late retry still gets the answer; after the TTL it is
+    assumed nobody will retry any more."""
+    async with sessionmaker() as session, session.begin():
+        deleted = await session.scalars(
+            delete(IdempotencyKey)
+            .where(IdempotencyKey.created_at < func.now() - older_than)
+            .returning(IdempotencyKey.key)
+        )
+        return len(deleted.all())
+
+
 async def run_reaper(
     sessionmaker: async_sessionmaker[AsyncSession],
     *,
     interval: float,
     pending_timeout: timedelta,
     stop: asyncio.Event,
+    key_ttl: timedelta = timedelta(hours=24),
 ) -> None:
     """Expire stuck orders every `interval` seconds until `stop` is set.
 
@@ -93,6 +109,9 @@ async def run_reaper(
                 expired = await expire_stuck_orders(sessionmaker, older_than=pending_timeout)
                 if len(expired) < BATCH_SIZE:
                     break
+            purged = await purge_idempotency_keys(sessionmaker, older_than=key_ttl)
+            if purged:
+                logger.info("purged idempotency keys", extra={"count": purged})
         except Exception:
             logger.exception("reaper pass failed")
         with contextlib.suppress(TimeoutError):  # the interval elapsed: run another pass

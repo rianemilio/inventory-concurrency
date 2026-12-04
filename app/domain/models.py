@@ -118,3 +118,20 @@ class StockMovement(Base):
     )
     order_id: Mapped[int | None] = mapped_column(ForeignKey("orders.id"))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class IdempotencyKey(Base):
+    """A client-chosen key bound to the order that its request created.
+
+    It is inserted in the same transaction as the order (Tx1), so a key never exists without
+    its order, and a crash cannot leave one pointing at nothing. The primary key makes the
+    claim race-free: two requests with the same key cannot both insert it."""
+
+    __tablename__ = "idempotency_keys"
+    __table_args__ = (Index("ix_idempotency_keys_created_at", "created_at"),)
+
+    key: Mapped[str] = mapped_column(String(128), primary_key=True)
+    # SHA-256 of the canonical request: tells a replay from a different request using the key.
+    request_hash: Mapped[str] = mapped_column(String(64))
+    order_id: Mapped[int] = mapped_column(ForeignKey("orders.id"))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())

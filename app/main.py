@@ -40,6 +40,7 @@ def create_app(
                     app.state.sessionmaker,
                     interval=settings.reaper_interval_seconds,
                     pending_timeout=timedelta(seconds=settings.pending_timeout_seconds),
+                    key_ttl=timedelta(hours=settings.idempotency_ttl_hours),
                     stop=stop_reaper,
                 )
             )

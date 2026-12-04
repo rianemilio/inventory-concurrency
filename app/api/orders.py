@@ -2,11 +2,11 @@ from datetime import datetime
 from decimal import Decimal
 from typing import Annotated
 
-from fastapi import APIRouter, status
+from fastapi import APIRouter, Response, status
 from pydantic import BaseModel, Field
 
 from app.api.deps import OrderServiceDep
-from app.api.params import BodyId, OrderId, Quantity
+from app.api.params import BodyId, IdempotencyKeyHeader, OrderId, Quantity
 from app.domain.enums import OrderStatus
 from app.services.orders import OrderDetails, OrderLine
 
@@ -55,9 +55,19 @@ class OrderRead(BaseModel):
 
 
 @router.post("", status_code=status.HTTP_201_CREATED)
-async def create_order(body: OrderCreate, service: OrderServiceDep) -> OrderRead:
+async def create_order(
+    body: OrderCreate,
+    service: OrderServiceDep,
+    response: Response,
+    idempotency_key: IdempotencyKeyHeader = None,
+) -> OrderRead:
+    """Place an order. Send an Idempotency-Key header to make retries safe: repeating the
+    request (same key, same content) returns the original order instead of creating another."""
     lines = [OrderLine(i.product_id, i.quantity) for i in body.items]
-    return OrderRead.from_details(await service.place_order(lines))
+    details = await service.place_order(lines, idempotency_key=idempotency_key)
+    if details.replayed:
+        response.headers["Idempotent-Replayed"] = "true"
+    return OrderRead.from_details(details)
 
 
 @router.get("/{order_id}")

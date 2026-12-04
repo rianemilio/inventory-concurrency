@@ -54,11 +54,19 @@ class PaymentFailedError(DomainError):
 class OrderFailedError(DomainError):
     """Raised after the order was recorded as FAILED (Tx3). Carries what the client needs."""
 
-    def __init__(self, order_id: int, reason: str, product_id: int | None = None) -> None:
+    def __init__(
+        self,
+        order_id: int,
+        reason: str,
+        product_id: int | None = None,
+        *,
+        replayed: bool = False,
+    ) -> None:
         super().__init__(reason)
         self.order_id = order_id
         self.reason = reason
         self.product_id = product_id
+        self.replayed = replayed  # the answer to a repeated Idempotency-Key, not a new failure
 
 
 class OptimisticConflictError(DomainError):
@@ -87,3 +95,18 @@ class StockLimitExceededError(DomainError):
             f"Stock for product {product_id} would exceed the maximum quantity a product can hold"
         )
         self.product_id = product_id
+
+
+class IdempotencyKeyReusedError(DomainError):
+    """The Idempotency-Key was already used for a request with different content."""
+
+    def __init__(self) -> None:
+        super().__init__("This Idempotency-Key was already used with a different request")
+
+
+class RequestInProgressError(DomainError):
+    """The request that owns this Idempotency-Key has not finished yet; try again shortly."""
+
+    def __init__(self, order_id: int | None = None) -> None:
+        super().__init__("A request with this Idempotency-Key is still being processed")
+        self.order_id = order_id

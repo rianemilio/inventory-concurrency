@@ -11,7 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from app.domain.enums import MovementReason, OrderStatus
 from app.domain.errors import OrderFailedError
-from app.domain.models import Order, OrderItem, Product, StockMovement
+from app.domain.models import IdempotencyKey, Order, OrderItem, Product, StockMovement
 from app.services.orders import OrderDetails, OrderLine, OrderService
 from app.services.products import create_product
 
@@ -19,7 +19,10 @@ from app.services.products import create_product
 async def truncate_all(engine: AsyncEngine) -> None:
     async with engine.begin() as conn:
         await conn.execute(
-            text("TRUNCATE stock_movements, order_items, orders, products RESTART IDENTITY CASCADE")
+            text(
+                "TRUNCATE idempotency_keys, stock_movements, order_items, orders, products "
+                "RESTART IDENTITY CASCADE"
+            )
         )
 
 
@@ -103,17 +106,23 @@ async def insert_order(
     status: OrderStatus = OrderStatus.PENDING,
     *,
     age: timedelta | None = None,
+    idempotency: tuple[str, str] | None = None,
 ) -> int:
     """Insert an order (default PENDING) without touching stock, as Tx1 would.
 
     Lets tests hold an order in a state the public API passes through too quickly to catch.
-    `age` backdates created_at, to simulate an order that has been there for a while."""
+    `age` backdates created_at, to simulate an order that has been there for a while.
+    `idempotency` is a (key, request_hash) pair to bind to the order, as Tx1 would."""
     async with sessionmaker() as session, session.begin():
         order = Order(status=status)
         if age is not None:
             order.created_at = datetime.now(UTC) - age
         session.add(order)
         await session.flush()
+        if idempotency is not None:
+            session.add(
+                IdempotencyKey(key=idempotency[0], request_hash=idempotency[1], order_id=order.id)
+            )
         session.add_all(
             OrderItem(
                 order_id=order.id,

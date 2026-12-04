@@ -7,7 +7,7 @@ Integers in JSON bodies are strict: `true` or `"5"` are not quantities.
 
 from typing import Annotated
 
-from fastapi import Path, Query
+from fastapi import Header, Path, Query
 from pydantic import AfterValidator, Field
 
 from app.domain.limits import MAX_BIGINT, MAX_INT32
@@ -37,3 +37,10 @@ def _storable(value: str) -> str:
 
 Sku = Annotated[str, Field(min_length=1, max_length=64), AfterValidator(_storable)]
 ProductName = Annotated[str, Field(min_length=1, max_length=200), AfterValidator(_storable)]
+
+# Idempotency-Key header: any client-chosen string (a UUID is the usual choice), kept to a
+# conservative alphabet so it is safe in logs and as a database key.
+IdempotencyKeyHeader = Annotated[
+    str | None,
+    Header(alias="Idempotency-Key", min_length=1, max_length=128, pattern=r"^[A-Za-z0-9._:-]+$"),
+]

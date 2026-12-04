@@ -19,12 +19,14 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from decimal import Decimal
 
-from sqlalchemy import select, update
+from sqlalchemy import delete, select, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.db.retry import RetryPolicy, retry_async
 from app.domain.enums import OrderStatus
 from app.domain.errors import (
+    IdempotencyKeyReusedError,
     InsufficientStockError,
     InvalidOrderError,
     OptimisticConflictError,
@@ -33,15 +35,24 @@ from app.domain.errors import (
     OrderNotFoundError,
     OrderNotPendingError,
     PaymentFailedError,
+    RequestInProgressError,
 )
-from app.domain.models import Order, OrderItem, Product
+from app.domain.models import IdempotencyKey, Order, OrderItem, Product
 from app.logging import bind_order
 from app.payment.gateway import PaymentGateway
+from app.services.idempotency import hash_request
 from app.stock.base import StockReserver
 
 logger = logging.getLogger(__name__)
 
 type Sessionmaker = async_sessionmaker[AsyncSession]
+
+# A key can be released between our conflict on it and our lookup of it; try again a few times.
+_CLAIM_ATTEMPTS = 3
+
+
+class _IdempotencyKeyTaken(Exception):
+    """Internal: the key is already bound to another order. Raising it rolls Tx1 back."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -54,6 +65,7 @@ class OrderLine:
 class OrderDetails:
     order: Order
     items: Sequence[OrderItem]
+    replayed: bool = False  # the answer to a repeated Idempotency-Key, not a new order
 
     @property
     def total(self) -> Decimal:
@@ -88,9 +100,29 @@ class OrderService:
         self._reserver = reserver
         self._retry = retry_policy or RetryPolicy()
 
-    async def place_order(self, lines: Sequence[OrderLine]) -> OrderDetails:
+    async def place_order(
+        self, lines: Sequence[OrderLine], *, idempotency_key: str | None = None
+    ) -> OrderDetails:
+        """Place an order. With an idempotency key, repeating the request does not create a
+        second order: it returns (or reports) the outcome of the first one."""
         validate_lines(lines)
-        order_id = await self._create_pending(lines)
+        request_hash = (
+            hash_request((line.product_id, line.quantity) for line in lines)
+            if idempotency_key is not None
+            else None
+        )
+        order_id: int | None = None
+        for _ in range(_CLAIM_ATTEMPTS):
+            try:
+                order_id = await self._create_pending(lines, idempotency_key, request_hash)
+                break
+            except _IdempotencyKeyTaken:
+                assert idempotency_key is not None and request_hash is not None
+                replay = await self._replay(idempotency_key, request_hash)
+                if replay is not None:
+                    return replay
+        if order_id is None:
+            raise RequestInProgressError  # the key kept changing under us; ask to try again
         with bind_order(order_id):  # every log line below carries the order id
             logger.info("order created", extra={"items": len(lines)})
             try:
@@ -112,6 +144,10 @@ class OrderService:
                 # Unexpected failure (e.g. database error): do not leave the order PENDING.
                 logger.exception("order processing crashed")
                 await self._mark_failed(order_id, "Internal error while processing the order")
+                if idempotency_key is not None:
+                    # Nothing was reserved and the order is closed, so a retry with the same key
+                    # may safely start over instead of being handed this internal error.
+                    await self._release_key(idempotency_key, order_id)
                 raise
             logger.info("order confirmed")
         return await self.get_order(order_id)
@@ -130,8 +166,13 @@ class OrderService:
                 raise OrderNotFoundError(order_id)
             return OrderDetails(order, await _load_items(session, order_id))
 
-    async def _create_pending(self, lines: Sequence[OrderLine]) -> int:
-        """Tx1. Raising inside rolls everything back, so an invalid order leaves no trace."""
+    async def _create_pending(
+        self, lines: Sequence[OrderLine], key: str | None, request_hash: str | None
+    ) -> int:
+        """Tx1. Raising inside rolls everything back, so an invalid order leaves no trace.
+
+        The idempotency key, if any, is claimed in this same transaction, after the checks that
+        can reject the request: an invalid request does not consume the key."""
         ids = sorted(line.product_id for line in lines)
         async with self._sessionmaker() as session, session.begin():
             products = {
@@ -147,6 +188,17 @@ class OrderService:
             order = Order(status=OrderStatus.PENDING)
             session.add(order)
             await session.flush()
+            if key is not None and request_hash is not None:
+                # ON CONFLICT DO NOTHING waits if another transaction is inserting the same key,
+                # and answers "nothing inserted" once it commits: no duplicate-key error to parse.
+                claimed = await session.scalar(
+                    pg_insert(IdempotencyKey)
+                    .values(key=key, request_hash=request_hash, order_id=order.id)
+                    .on_conflict_do_nothing(index_elements=[IdempotencyKey.key])
+                    .returning(IdempotencyKey.key)
+                )
+                if claimed is None:
+                    raise _IdempotencyKeyTaken  # rolls back the order inserted just above
             session.add_all(
                 OrderItem(
                     order_id=order.id,
@@ -158,6 +210,47 @@ class OrderService:
                 for line in lines
             )
             return order.id
+
+    async def _replay(self, key: str, request_hash: str) -> OrderDetails | None:
+        """The answer for a key that is already taken, or None if it was released meanwhile.
+
+        Derived from the order itself: a confirmed or cancelled order is returned as it is now,
+        a failed one is reported as the same failure, and one still PENDING is "in progress"."""
+        async with self._sessionmaker() as session:
+            record = await session.get(IdempotencyKey, key)
+            if record is None:
+                return None
+            if record.request_hash != request_hash:
+                raise IdempotencyKeyReusedError
+            order = await session.get(Order, record.order_id)
+            assert order is not None  # the key and its order are created in one transaction
+            items = await _load_items(session, order.id)
+        with bind_order(order.id):
+            logger.info("idempotent replay", extra={"order_status": order.status})
+        match order.status:
+            case OrderStatus.PENDING:
+                raise RequestInProgressError(order.id)
+            case OrderStatus.FAILED:
+                raise OrderFailedError(
+                    order.id,
+                    order.failure_reason or "Order failed",
+                    order.failure_product_id,
+                    replayed=True,
+                )
+            case _:
+                return OrderDetails(order, items, replayed=True)
+
+    async def _release_key(self, key: str, order_id: int) -> None:
+        """Best effort: if this fails too, the key stays bound to the (FAILED) order."""
+        try:
+            async with self._sessionmaker() as session, session.begin():
+                await session.execute(
+                    delete(IdempotencyKey).where(
+                        IdempotencyKey.key == key, IdempotencyKey.order_id == order_id
+                    )
+                )
+        except Exception:
+            logger.exception("could not release the idempotency key")
 
     async def _confirm(self, order_id: int) -> None:
         """Tx2. Any exception leaves the database exactly as it was before this call."""
