@@ -52,3 +52,26 @@ jobs:
         run: uv run alembic upgrade head
       - name: Tests
         run: uv run pytest -v
+
+  docker-build:
+    # The other jobs never build the image, so a broken Dockerfile would stay green.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the image
+        run: docker build -t estoque-api .
+      - name: Runs as an unprivileged user
+        run: |
+          uid="$(docker run --rm --entrypoint id estoque-api -u)"
+          echo "uid inside the container: $uid"
+          test "$uid" != "0"
+      - name: Declares a healthcheck
+        run: |
+          hc="$(docker inspect --format '{{json .Config.Healthcheck}}' estoque-api)"
+          echo "$hc"
+          # Fail closed: pass only if we got a JSON object. An empty answer (a wrong
+          # template) or "null" (no healthcheck) must both fail.
+          case "$hc" in
+            "{"*) ;;
+            *) echo "no healthcheck found"; exit 1 ;;
+          esac
