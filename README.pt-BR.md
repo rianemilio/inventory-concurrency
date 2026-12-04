@@ -150,15 +150,17 @@ confere e debita. Pedidos concorrentes para um produto fazem fila no lock da lin
 conferência e o débito nunca se intercalam. Simples e sempre correta; o custo é esperar
 enquanto outro segura o lock.
 
-**Otimista**: sem locks enquanto decide. Lê `(quantidade, versão)` e executa um único
-comando atômico:
+**Otimista**: nenhum lock é segurado enquanto decide. Lê `(quantidade, versão)` e executa um
+único comando atômico:
 
 ```sql
 UPDATE products SET available_quantity = available_quantity - :q, version = version + 1
 WHERE id = :id AND version = :seen_version AND available_quantity >= :q
 ```
 
-Zero linhas atualizadas significa que alguém alterou o produto antes. O código relê para
+Zero linhas atualizadas significa que alguém alterou o produto antes. (O próprio `UPDATE`
+ainda pega o lock da linha até o fim da transação, então tentativas concorrentes na *mesma*
+linha fazem fila no PostgreSQL mesmo aqui; veja a próxima seção.) O código relê para
 separar falta real de estoque (falha de negócio, nunca repetida) de corrida perdida (a Tx2
 inteira é refeita depois de um backoff exponencial com jitter total, até `MAX_RETRIES`
 vezes).
@@ -197,7 +199,7 @@ O que tirar disso:
   contra 2,2 s da pessimista. Num único produto muito disputado, a otimista ou perde pedidos
   ou perde tempo; esse é o trade-off, não um bug.
 - A otimista compensa quando os conflitos são **raros** (muitos produtos, poucos compradores
-  em cada): nenhum lock é segurado e quase todo `UPDATE` funciona de primeira. Este benchmark
+  em cada): nenhum lock é segurado enquanto decide e quase todo `UPDATE` funciona de primeira. Este benchmark
   mede de propósito o oposto, o caso mais difícil.
 
 ## Página de demonstração
@@ -222,6 +224,38 @@ confirmados para 10 unidades, e o ledger deixa de explicar o estoque.
 rajada por vez, limita a rajada a 150 pedidos, e cada execução cria um produto temporário e
 apaga ele (e os pedidos dele) no final. O mesmo runner (`app/demo/runner.py`) alimenta o
 `make bench`.
+
+### Por que a otimista desaba numa linha muito disputada
+
+Medido com a demo (otimista, `MAX_RETRIES=20`, estoque igual ao número de pedidos, de modo
+que todo pedido poderia ter sucesso; uma rodada por coluna, então a forma é estável mas os
+números exatos variam):
+
+| Pedidos simultâneos | 20 | 40 | 60 | 80 | 100 | 120 | 150 |
+|---|---|---|---|---|---|---|---|
+| Confirmados | 20 | 40 | 60 | 75 | 53 | 49 | 37 |
+| Tempo | 0,6 s | 1,6 s | 2,8 s | 5,4 s | 7,3 s | 9,2 s | 12,1 s |
+
+Há um precipício entre 60 e 80, e depois dele **mais concorrentes confirmam menos pedidos**.
+O que os logs e o `pg_stat_activity` mostram durante uma rajada de 150 pedidos:
+
+- De 80 a 137 sessões do banco esperam o lock de uma mesma linha (`Lock / tuple`) ao mesmo
+  tempo, com uma única sessão segurando. Todas as tentativas fazem fila na linha do produto.
+- Uma tentativa leva então uns 0,5 s, e não os poucos milissegundos do trabalho em si, e o
+  backoff (dezenas de milissegundos) é desprezível perto da fila.
+- Quando uma tentativa finalmente pega o lock, quase sempre descobre que outra já mudou a
+  versão, então falha e vai para o fim da fila. Cada pedido tem 21 tentativas, que duram uns
+  10 s, e nesse tempo só uns 40 pedidos passam. Todo pedido que não ganhou fez exatamente 20
+  retries e desistiu a até um segundo dos outros.
+
+Então a perda é aritmética, não azar: é definida pelo orçamento de retries e pelo tamanho da
+fila, não pelo estoque, e por isso o resultado quase não muda de uma rodada para outra. A
+pessimista também faz fila na linha, mas cada pedido passa pela fila uma vez e sai; a
+otimista passa até 21 vezes, quase sempre para ouvir que precisa tentar de novo. Subir
+`MAX_RETRIES` para 200 confirma os 150 (em uns 25 s). Para uma linha muito disputada, o
+mais adequado é um update condicional atômico que dispensa a versão
+(`SET qty = qty - :q WHERE id = :id AND qty >= :q`), que não é o que a estratégia baseada em
+versão deste projeto faz.
 
 ## Testes
 

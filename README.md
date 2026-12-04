@@ -151,7 +151,7 @@ check and debit. Concurrent orders for a product queue on the row lock, so the c
 the debit can never interleave. Simple and always correct; the cost is waiting while
 someone else holds the lock.
 
-**Optimistic**: no locks while deciding. Read `(quantity, version)`, then one atomic
+**Optimistic**: no lock is held while deciding. Read `(quantity, version)`, then one atomic
 statement:
 
 ```sql
@@ -159,7 +159,9 @@ UPDATE products SET available_quantity = available_quantity - :q, version = vers
 WHERE id = :id AND version = :seen_version AND available_quantity >= :q
 ```
 
-Zero rows updated means someone else changed the product first. The code re-reads to tell
+Zero rows updated means someone else changed the product first. (The `UPDATE` itself still
+takes the row lock until the transaction ends, so concurrent attempts on the *same* row queue
+up in PostgreSQL even here; see the next section.) The code re-reads to tell
 a real shortage (business failure, never retried) from a lost race (the whole Tx2 is
 re-run after an exponential backoff with full jitter, up to `MAX_RETRIES` times).
 
@@ -196,8 +198,8 @@ What to take from it:
   sales were lost). Raising `MAX_RETRIES` to 200 confirmed all 150, at the price of about
   25 s against 2.2 s for the pessimistic strategy. On one hot product, optimistic either
   loses orders or loses time; that is the trade-off, not a bug.
-- Optimistic pays off when conflicts are **rare** (many products, few buyers each): no
-  locks are held, and almost every `UPDATE` succeeds on the first try. This benchmark
+- Optimistic pays off when conflicts are **rare** (many products, few buyers each): no lock
+  is held while deciding, and almost every `UPDATE` succeeds on the first try. This benchmark
   deliberately measures the opposite, the hardest case.
 
 ## Demo page
@@ -222,6 +224,38 @@ It is meant for local demonstrations only: it is off unless `ENABLE_DEMO=true`, 
 burst at a time, caps a burst at 150 orders, and each run creates a temporary product and
 deletes it (and its orders) afterwards. The same runner (`app/demo/runner.py`) powers
 `make bench`.
+
+### Why optimistic collapses on one hot row
+
+Measured with the demo (optimistic, `MAX_RETRIES=20`, stock equal to the number of orders,
+so every order could succeed; one run per column, so the shape is stable but the exact
+numbers vary):
+
+| Simultaneous orders | 20 | 40 | 60 | 80 | 100 | 120 | 150 |
+|---|---|---|---|---|---|---|---|
+| Confirmed | 20 | 40 | 60 | 75 | 53 | 49 | 37 |
+| Time | 0.6 s | 1.6 s | 2.8 s | 5.4 s | 7.3 s | 9.2 s | 12.1 s |
+
+There is a cliff between 60 and 80, and past it **more contenders confirm fewer orders**.
+What the logs and `pg_stat_activity` show during a 150-order burst:
+
+- 80 to 137 database sessions wait on one row lock (`Lock / tuple`) at the same time, with
+  a single session holding it. All the attempts queue on the product row.
+- An attempt therefore takes about 0.5 s, not the few milliseconds of its own work, and the
+  backoff (tens of milliseconds) is negligible next to the queue.
+- When an attempt finally gets the lock it usually finds that someone else bumped the
+  version, so it fails and joins the back of the queue. Each order has 21 attempts, which
+  last about 10 s, and in that time only about 40 orders get through. Every order that did
+  not win made exactly 20 retries and gave up within about a second of the others.
+
+So the loss is arithmetic, not bad luck: it is set by the retry budget and the length of the
+queue, not by the stock, which is why the result barely changes from run to run. The
+pessimistic strategy also queues on the row, but each order passes through the queue once
+and leaves; the optimistic one passes through it up to 21 times, mostly to be told to retry.
+Raising `MAX_RETRIES` to 200 confirms all 150 (in about 25 s). For a hot row the better fit is
+an atomic conditional update that needs no version at all
+(`SET qty = qty - :q WHERE id = :id AND qty >= :q`), which is not what this project's
+version-based strategy does.
 
 ## Tests
 

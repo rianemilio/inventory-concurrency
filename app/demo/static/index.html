@@ -66,7 +66,7 @@ what the database says.</p>
 
 <dl>
   <dt>pessimistic</dt><dd>locks the product row; orders queue, never collide.</dd>
-  <dt>optimistic</dt><dd>no locks; a version check detects collisions and the loser retries.</dd>
+  <dt>optimistic</dt><dd>no lock while deciding; the UPDATE checks the version, and the loser retries. On one hot row the attempts still queue on the row lock.</dd>
   <dt>naive</dt><dd>reads, pauses, writes an absolute value: orders overwrite each other. Expect more confirmed orders than units, and a ledger that no longer explains the stock. It sleeps 50 ms inside every order to widen the race window, so its time is not comparable with the others.</dd>
   <dt>verdict</dt><dd><em>oversold by N</em>: N more orders were confirmed than there were units. <em>ledger mismatch</em>: the stock does not equal the sum of the movements. <em>lost to contention</em> (optimistic only): the stock is still consistent, but those orders ran out of retries and failed although units were available; <code>MAX_RETRIES</code> trades lost orders for time.</dd>
 </dl>
