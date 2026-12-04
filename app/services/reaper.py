@@ -1,0 +1,68 @@
+"""Recovery of orders that were left PENDING.
+
+Tx1 commits the order as PENDING before Tx2 starts. If the process dies in between (or the
+database goes away right when Tx3 should record a failure), the order stays PENDING forever.
+The reaper expires such orders: it marks them FAILED with an explanatory reason.
+
+No stock has to be given back: stock is only taken inside Tx2, in the same transaction that
+confirms the order, so a PENDING order never reserved anything.
+"""
+
+import logging
+from datetime import timedelta
+
+from sqlalchemy import func, select, update
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from app.domain.enums import OrderStatus
+from app.domain.models import Order
+from app.logging import bind_order
+
+logger = logging.getLogger(__name__)
+
+BATCH_SIZE = 100
+
+
+def expired_reason(older_than: timedelta) -> str:
+    seconds = older_than.total_seconds()
+    return f"Expired: still PENDING after {seconds:.0f} s, processing was interrupted"
+
+
+async def expire_stuck_orders(
+    sessionmaker: async_sessionmaker[AsyncSession],
+    *,
+    older_than: timedelta,
+    batch_size: int = BATCH_SIZE,
+) -> list[int]:
+    """Expire up to `batch_size` PENDING orders older than `older_than`; return their ids.
+
+    FOR UPDATE SKIP LOCKED does two jobs at once. An order that a Tx2 (or a cancellation) is
+    working on holds its row lock, so it is skipped and never expired under that transaction's
+    feet. And two reapers running at the same time (several workers) never pick the same
+    order: each takes a different batch instead of waiting for the other.
+
+    Age is measured with the database clock, so it does not depend on the app servers' clocks.
+    """
+    async with sessionmaker() as session, session.begin():
+        ids = list(
+            await session.scalars(
+                select(Order.id)
+                .where(
+                    Order.status == OrderStatus.PENDING,
+                    Order.created_at < func.now() - older_than,
+                )
+                .order_by(Order.id)
+                .limit(batch_size)
+                .with_for_update(skip_locked=True)
+            )
+        )
+        if ids:
+            await session.execute(
+                update(Order)
+                .where(Order.id.in_(ids))
+                .values(status=OrderStatus.FAILED, failure_reason=expired_reason(older_than))
+            )
+    for order_id in ids:
+        with bind_order(order_id):
+            logger.warning("order expired", extra={"pending_for_s": older_than.total_seconds()})
+    return ids

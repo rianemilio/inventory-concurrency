@@ -1,5 +1,6 @@
 from typing import Literal
 
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 type LockStrategy = Literal["pessimistic", "optimistic", "atomic"]
@@ -30,3 +31,9 @@ class Settings(BaseSettings):
     # Serves the /demo page and POST /demo/run, which fires hundreds of concurrent
     # transactions on demand. Off by default: only meant for local demonstrations.
     enable_demo: bool = False
+
+    # Orders left PENDING (the process died between Tx1 and Tx2) are expired by a background
+    # task. The timeout must be longer than the slowest legitimate Tx2, retries included.
+    reaper_enabled: bool = True
+    reaper_interval_seconds: float = Field(default=60, gt=0)
+    pending_timeout_seconds: float = Field(default=300, gt=0)

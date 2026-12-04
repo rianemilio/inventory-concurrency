@@ -49,6 +49,15 @@ class Product(Base):
 
 class Order(Base):
     __tablename__ = "orders"
+    __table_args__ = (
+        # Only PENDING orders are ever looked up by age (by the reaper), and there are few of
+        # them, so the index only contains those rows.
+        Index(
+            "ix_orders_pending_created_at",
+            "created_at",
+            postgresql_where=text("status = 'PENDING'"),
+        ),
+    )
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
     status: Mapped[OrderStatus] = mapped_column(

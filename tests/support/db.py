@@ -3,6 +3,7 @@
 import asyncio
 from collections.abc import Sequence
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
 from sqlalchemy import func, select, text
@@ -100,12 +101,17 @@ async def insert_order(
     sessionmaker: async_sessionmaker[AsyncSession],
     lines: Sequence[tuple[int, int]],
     status: OrderStatus = OrderStatus.PENDING,
+    *,
+    age: timedelta | None = None,
 ) -> int:
     """Insert an order (default PENDING) without touching stock, as Tx1 would.
 
-    Lets tests hold an order in a state the public API passes through too quickly to catch."""
+    Lets tests hold an order in a state the public API passes through too quickly to catch.
+    `age` backdates created_at, to simulate an order that has been there for a while."""
     async with sessionmaker() as session, session.begin():
         order = Order(status=status)
+        if age is not None:
+            order.created_at = datetime.now(UTC) - age
         session.add(order)
         await session.flush()
         session.add_all(
