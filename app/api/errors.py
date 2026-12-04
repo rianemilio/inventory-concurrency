@@ -1,6 +1,7 @@
 """Single place where domain errors become HTTP responses."""
 
 from fastapi import FastAPI, Request, status
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
 from app.domain.errors import (
@@ -42,6 +43,16 @@ def register_exception_handlers(app: FastAPI) -> None:
     @app.exception_handler(InvalidOrderError)
     async def invalid_order(_: Request, exc: InvalidOrderError) -> JSONResponse:
         return _detail(status.HTTP_422_UNPROCESSABLE_CONTENT, exc)
+
+    @app.exception_handler(RequestValidationError)
+    async def invalid_request(_: Request, exc: RequestValidationError) -> JSONResponse:
+        # FastAPI's default response echoes the rejected value back ("input"). That is
+        # noisy for big payloads and crashes the encoder on text that cannot be UTF-8
+        # (a lone surrogate), turning a 422 into a 500. Keep only where and why.
+        errors = [{"type": e["type"], "loc": list(e["loc"]), "msg": e["msg"]} for e in exc.errors()]
+        return JSONResponse(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, content={"detail": errors}
+        )
 
     @app.exception_handler(OrderFailedError)
     async def order_failed(_: Request, exc: OrderFailedError) -> JSONResponse:

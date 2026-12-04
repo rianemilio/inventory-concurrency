@@ -6,6 +6,7 @@ from fastapi import APIRouter, status
 from pydantic import BaseModel, Field
 
 from app.api.deps import OrderServiceDep
+from app.api.params import BodyId, OrderId, Quantity
 from app.domain.enums import OrderStatus
 from app.services.orders import OrderDetails, OrderLine
 
@@ -13,8 +14,8 @@ router = APIRouter(prefix="/orders", tags=["orders"])
 
 
 class OrderItemIn(BaseModel):
-    product_id: int
-    quantity: Annotated[int, Field(gt=0)]
+    product_id: BodyId
+    quantity: Quantity
 
 
 class OrderCreate(BaseModel):
@@ -58,10 +59,10 @@ async def create_order(body: OrderCreate, service: OrderServiceDep) -> OrderRead
 
 
 @router.get("/{order_id}")
-async def get_order(order_id: int, service: OrderServiceDep) -> OrderRead:
+async def get_order(order_id: OrderId, service: OrderServiceDep) -> OrderRead:
     return OrderRead.from_details(await service.get_order(order_id))
 
 
 @router.post("/{order_id}/cancel")
-async def cancel_order(order_id: int, service: OrderServiceDep) -> OrderRead:
+async def cancel_order(order_id: OrderId, service: OrderServiceDep) -> OrderRead:
     return OrderRead.from_details(await service.cancel_order(order_id))
