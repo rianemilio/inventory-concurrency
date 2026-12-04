@@ -1,15 +1,271 @@
 # Estoque
 
-Inventory management API focused on **concurrency and consistency**: stock must never go
-negative, multi-item orders are atomic, and every stock change is auditable.
+Inventory management API focused on **concurrency and consistency**. Stock never goes
+negative, multi-item orders are atomic, every stock change is recorded in an auditable
+ledger, and two locking strategies (pessimistic and optimistic) can be compared with the
+same tests and the same benchmark.
 
-> Work in progress. The full README (architecture, lock strategy comparison, trade-offs,
-> known limitations) comes in the final phase. Portuguese version: [README.pt-BR.md](README.pt-BR.md).
+Portuguese version: [README.pt-BR.md](README.pt-BR.md).
+
+**Stack:** Python 3.12, FastAPI, SQLAlchemy 2.0 (async), asyncpg, PostgreSQL 16, Alembic,
+pytest, Ruff, Pyright (strict).
+
+## The problem
+
+A hundred customers click "buy" on the last ten units at the same time. A naive
+read-check-write implementation reads `10` in all hundred requests, accepts all of them and
+writes back a wrong number: the shop sold stock it did not have. This project exists to
+show how to prevent that, how to prove it with real concurrent tests, and what each
+solution costs.
+
+The repository includes the *bug itself* as a control experiment
+(`tests/support/naive_reserver.py`, never wired into the app): the same concurrency test
+that passes for both strategies fails for the naive one by confirming more orders than
+there were units.
 
 ## Quick start
 
 ```bash
-docker compose up --build      # or podman-compose; API on http://localhost:8000 (docs at /docs), runs migrations
-make install                   # local dev dependencies (requires uv)
-make lint typecheck test       # what CI runs
+make up                  # API + databases, runs migrations (Docker or Podman, auto-detected)
+# API on http://localhost:8000, interactive docs on /docs
+
+make install             # local dev dependencies (requires uv)
+make check               # lint + strict typing + all tests (what CI runs)
+make bench               # compare the two lock strategies on your machine
 ```
+
+Everything needs a container engine for PostgreSQL. `make` uses `docker compose` when
+`docker` exists and `podman-compose` otherwise. Tests run against a **real PostgreSQL**
+(never SQLite: lock behavior differs) on port 5433, in a disposable tmpfs database.
+
+Example:
+
+```bash
+curl -X POST localhost:8000/products -H 'content-type: application/json' \
+  -d '{"sku": "MUG-1", "name": "Mug", "price": "9.90", "initial_quantity": 10}'
+
+curl -X POST localhost:8000/orders -H 'content-type: application/json' \
+  -d '{"items": [{"product_id": 1, "quantity": 3}]}'
+```
+
+## API
+
+| Method and path | Description |
+|---|---|
+| `GET /health` | Liveness plus a database check |
+| `POST /products` | Create a product; `initial_quantity` is recorded as an `INITIAL` movement. `409` on duplicate SKU |
+| `GET /products` | List (active only by default; `include_inactive`, `limit`, `offset`) |
+| `GET /products/{id}` | One product (inactive ones included) |
+| `PATCH /products/{id}` | Change `name`, `price`, `active`. Stock and SKU are rejected with `422` |
+| `DELETE /products/{id}` | Soft delete (`active = false`), idempotent |
+| `POST /products/{id}/restock` | Add incoming stock (`RESTOCK` movement) |
+| `GET /products/{id}/movements` | Stock ledger, newest first, paginated |
+| `POST /orders` | Place an order. `201` when confirmed; `409` with `order_id`, `status`, `reason`, `product_id` when it was recorded as `FAILED`; `422` for invalid requests |
+| `GET /orders/{id}` | Order with items (price snapshot) and total |
+| `POST /orders/{id}/cancel` | Cancel a `PENDING` or `CONFIRMED` order (stock is returned); `409` otherwise |
+
+## How an order is processed
+
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant S as OrderService
+    participant DB as PostgreSQL
+    C->>S: POST /orders
+    Note over S: validate (duplicates, quantity)
+    S->>DB: Tx1: check products, INSERT order PENDING + items (price snapshot)
+    DB-->>S: committed
+    loop retry on transient conflict (up to 20, backoff + jitter)
+        S->>DB: Tx2: SELECT order FOR UPDATE
+        S->>DB: reserve stock (strategy) + ORDER movements
+        S->>DB: charge payment, order = CONFIRMED
+    end
+    alt Tx2 committed
+        S-->>C: 201 CONFIRMED
+    else no stock / payment declined / retries exhausted
+        Note over DB: Tx2 rolled back: nothing was reserved
+        S->>DB: Tx3: order = FAILED + reason
+        S-->>C: 409 FAILED (order_id, reason, product_id)
+    end
+```
+
+Why **three** transactions and not one? If a single transaction rolled back after a
+failure, the `FAILED` order would be rolled back with it. We want a durable record of what
+the customer tried, so the `PENDING` row is committed first (Tx1) and the failure is
+written after Tx2's rollback (Tx3). The price snapshot (`unit_price`) keeps old orders
+intact when a product's price changes later.
+
+### Data model
+
+```mermaid
+erDiagram
+    products ||--o{ order_items : "sold in"
+    orders ||--|{ order_items : contains
+    products ||--o{ stock_movements : "ledger of"
+    orders |o--o{ stock_movements : "caused by"
+    products {
+        bigint id PK
+        varchar sku UK
+        numeric price "CHECK >= 0"
+        int available_quantity "CHECK >= 0"
+        int version "optimistic locking"
+        bool active "soft delete"
+    }
+    orders {
+        bigint id PK
+        varchar status "PENDING CONFIRMED CANCELLED FAILED"
+        varchar failure_reason
+    }
+    order_items {
+        bigint order_id PK
+        bigint product_id PK
+        int quantity "CHECK > 0"
+        numeric unit_price "snapshot"
+    }
+    stock_movements {
+        bigint id PK
+        bigint product_id FK
+        int delta "CHECK <> 0"
+        varchar reason "INITIAL RESTOCK ORDER CANCELLATION"
+        bigint order_id FK
+    }
+```
+
+**Invariant:** for every product, `SUM(stock_movements.delta) = available_quantity`, and a
+stock change and its movement are always written in the same transaction. The tests check
+it three independent ways (the column, the sum of the ledger, and incoming stock minus the
+quantity of `CONFIRMED` orders computed from `order_items`).
+
+The database is the last line of defense, independent of application code: `CHECK`
+constraints reject negative stock, negative prices, empty movements and non-positive
+quantities, and the composite primary key of `order_items` rejects the same product twice
+in one order.
+
+## Locking strategies
+
+Select with `LOCK_STRATEGY=pessimistic|optimistic`. Both implement the same
+`StockReserver` interface (`reserve`, `release`, `restock`) and pass the same tests.
+
+**Pessimistic** (default): `SELECT ... FOR UPDATE` on every product of the order, then
+check and debit. Concurrent orders for a product queue on the row lock, so the check and
+the debit can never interleave. Simple and always correct; the cost is waiting while
+someone else holds the lock.
+
+**Optimistic**: no locks while deciding. Read `(quantity, version)`, then one atomic
+statement:
+
+```sql
+UPDATE products SET available_quantity = available_quantity - :q, version = version + 1
+WHERE id = :id AND version = :seen_version AND available_quantity >= :q
+```
+
+Zero rows updated means someone else changed the product first. The code re-reads to tell
+a real shortage (business failure, never retried) from a lost race (the whole Tx2 is
+re-run after an exponential backoff with full jitter, up to `MAX_RETRIES` times).
+
+**Deadlock avoidance:** the order row is always locked first, then products in ascending
+id order. Orders `(A, B)` and `(B, A)` therefore queue instead of deadlocking (there is a
+test with 100 of them at once).
+
+### Benchmark
+
+`make bench`: 100 simultaneous orders of one unit on a single product, median of 3 runs.
+Measured on an 8-core WSL2 machine with PostgreSQL 16 in Podman; take the absolute numbers
+as indicative and the ratios as the interesting part.
+
+| Scenario | Strategy | Time | Confirmed | No stock | Contention | Retries |
+|---|---|---|---|---|---|---|
+| 100 orders, stock 10 | pessimistic | 603 ms | 10 | 90 | 0 | 0 |
+| 100 orders, stock 10 | optimistic | 1191 ms | 10 | 90 | 0 | 175 |
+| 100 orders, stock 100 | pessimistic | 805 ms | 100 | 0 | 0 | 0 |
+| 100 orders, stock 100 | optimistic | 4163 ms | 100 | 0 | 0 | 803 |
+
+What to take from it:
+
+- Both strategies sell **exactly** the available stock. Correctness does not depend on the
+  strategy, only the cost does.
+- With **one hot product**, pessimistic wins clearly: waiting in line is cheaper than
+  redoing transactions. When there is plenty of stock, every order can succeed, so every
+  optimistic loser retries (803 retries for 100 orders).
+- That last case is also where optimistic can **fail orders by contention**: an order can
+  lose more races than the retry limit allows. It did not happen in the run above, but it
+  did in an earlier one (3 of 100 orders, recorded as `FAILED` with a reason that is *not*
+  "insufficient stock"). The number varies from run to run.
+- Optimistic pays off when conflicts are **rare** (many products, few buyers each): no
+  locks are held, and almost every `UPDATE` succeeds on the first try. This benchmark
+  deliberately measures the opposite, the hardest case.
+
+## Tests
+
+```bash
+make test        # everything (starts and migrates the test database)
+make test-unit   # only tests that need no database
+```
+
+- `tests/unit`: validation, retry/backoff (with injected clock and randomness), logging.
+- `tests/integration`: the HTTP API and the database constraints against real PostgreSQL.
+- `tests/concurrency`: real simultaneous orders with a 120-connection pool, so that every
+  order holds its own connection:
+  - 100 orders for 10 units on both strategies: exactly 10 confirmed, 90 failed for lack of
+    stock, nothing left `PENDING`, ledger equal to stock;
+  - the naive reserver as a control experiment (it oversells);
+  - crossed lock order, cancel racing the confirmation of the same order, restock racing
+    orders, and a mixed battery followed by the three-way invariant check;
+  - one smaller end-to-end test through HTTP.
+
+## Configuration
+
+Environment variables (or a `.env` file, see `.env.example`):
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `DATABASE_URL` | local PostgreSQL | SQLAlchemy async URL |
+| `DB_POOL_SIZE`, `DB_MAX_OVERFLOW` | 10, 10 | Connection pool |
+| `LOCK_STRATEGY` | `pessimistic` | `pessimistic` or `optimistic` |
+| `MAX_RETRIES` | 20 | Extra attempts after a transient conflict |
+| `RETRY_BASE_DELAY_MS` | 5 | Backoff base (doubles each retry, capped at 250 ms) |
+| `LOG_LEVEL`, `LOG_FORMAT` | `INFO`, `json` | `json` or `text` |
+
+## Observability
+
+Logs are one JSON object per line. Every line made while handling a request carries its
+`request_id` (taken from `X-Request-ID` when the client sends a sane one, generated
+otherwise, and returned in the response), and every line about an order carries its
+`order_id`, so a single order can be followed from the request to the retries to the
+outcome.
+
+## Project layout
+
+```
+app/
+  api/        HTTP layer: routers, central error handling, middleware, dependencies
+  domain/     models, enums, domain errors
+  services/   OrderService (Tx1/Tx2/Tx3, cancel), StockService (restock, history), products
+  stock/      StockReserver interface, pessimistic and optimistic strategies
+  payment/    PaymentGateway interface and a fake implementation
+  db/         engine and sessions, retry with backoff
+migrations/   Alembic
+scripts/      benchmark
+tests/        unit, integration, concurrency, support
+```
+
+## Known limitations
+
+These are deliberate scope cuts, not oversights:
+
+- **The payment runs inside Tx2**, while the row locks are held, so a slow provider holds
+  up other orders for the same products. A real system would reserve, release the locks,
+  charge, and confirm or compensate. Also, a retry after the charge (deadlock or
+  serialization failure) would charge again; a real gateway needs idempotency keys.
+- **An order can stay `PENDING` forever** if the process dies between Tx1 and Tx2. There is
+  no background job to expire or finish such orders.
+- **No idempotency on `POST /orders`:** a client that retries after a timeout creates a
+  second order.
+- **Cancelling does not refund the payment;** the gateway only has `charge`.
+- **A single hot row is a throughput ceiling for both strategies:** they serialize on it
+  (one by waiting, the other by retrying). Sharding the stock of very hot products would be
+  the next step.
+- **Optimistic can fail orders by contention** after exhausting its retries (see the
+  benchmark).
+- No authentication, rate limiting, cache or read replicas; one PostgreSQL instance with
+  `READ COMMITTED` isolation and explicit locks.
