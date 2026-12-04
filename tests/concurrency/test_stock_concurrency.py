@@ -19,7 +19,7 @@ from app.stock import build_reserver
 from app.stock.base import StockReserver
 from tests.support.db import failures, outcome, place_concurrently, seed_product
 
-STRATEGIES: list[LockStrategy] = ["pessimistic", "optimistic"]
+STRATEGIES: list[LockStrategy] = ["pessimistic", "optimistic", "atomic"]
 RETRY_LOGGER = "app.db.retry"
 
 
@@ -54,10 +54,10 @@ async def test_100_orders_for_10_units_sell_exactly_10(
     assert all(e.product_id == product for e in rejected)
     assert all("Insufficient stock" in e.reason for e in rejected)
     retries = [r for r in caplog.records if r.name == RETRY_LOGGER]
-    if strategy == "pessimistic":
-        assert retries == []  # row locks make orders queue instead of colliding
-    else:
+    if strategy == "optimistic":
         assert retries  # the version check really fired and was absorbed by retries
+    else:
+        assert retries == []  # pessimistic and atomic just queue on the row: no conflicts
 
 
 async def test_naive_read_then_write_oversells(
@@ -85,6 +85,8 @@ async def test_naive_read_then_write_oversells(
         # order, below the 20-retry limit; 100 orders would legitimately exhaust it (see the
         # benchmark and the README limitations).
         ("optimistic", 10),
+        # Atomic updates rows in ascending id order too, so it queues like the pessimistic one.
+        ("atomic", 50),
     ],
 )
 async def test_crossed_product_order_does_not_deadlock(
@@ -113,7 +115,7 @@ async def test_crossed_product_order_does_not_deadlock(
             1000 - total,
             total,
         )
-    if strategy == "pessimistic":
+    if strategy != "optimistic":
         assert not [r for r in caplog.records if r.name == RETRY_LOGGER]  # no deadlock, no retry
 
 
@@ -136,3 +138,26 @@ async def test_multi_item_orders_roll_back_cleanly_under_contention(
     assert (result_b.stock, result_b.ledger) == (0, 0)
     assert len(rejected) == 20
     assert all(isinstance(e, OrderFailedError) and e.product_id == b for e in rejected)
+
+
+@pytest.mark.parametrize("strategy", ["pessimistic", "atomic"])
+async def test_every_order_is_confirmed_when_stock_is_plentiful(
+    sessionmaker: async_sessionmaker[AsyncSession],
+    strategy: LockStrategy,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """150 orders for 150 units on one row: the hardest case for the optimistic strategy,
+    which loses about three quarters of them to contention with the default 20 retries
+    (see the README). The atomic strategy has no version to lose a race on, so it
+    confirms all of them without a single retry, as the pessimistic one does."""
+    product = await seed_product(sessionmaker, "HOT", stock=150)
+    service = _service(sessionmaker, build_reserver(strategy))
+
+    with caplog.at_level(logging.INFO, logger=RETRY_LOGGER):
+        results = await place_concurrently(service, [[OrderLine(product, 1)]] * 150)
+
+    assert not failures(results)
+    result = await outcome(sessionmaker, product)
+    assert (result.confirmed, result.failed, result.pending) == (150, 0, 0)
+    assert (result.stock, result.ledger, result.order_movements) == (0, 0, 150)
+    assert [r for r in caplog.records if r.name == RETRY_LOGGER] == []

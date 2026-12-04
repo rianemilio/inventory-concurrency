@@ -11,7 +11,7 @@ from app.main import create_app
 from tests.concurrency.conftest import concurrency_settings
 
 
-@pytest.fixture(params=["pessimistic", "optimistic"])
+@pytest.fixture(params=["pessimistic", "optimistic", "atomic"])
 async def client(request: pytest.FixtureRequest) -> AsyncIterator[AsyncClient]:
     strategy: LockStrategy = request.param
     app = create_app(concurrency_settings(lock_strategy=strategy))

@@ -25,7 +25,7 @@ from tests.support.db import (
     stock_report,
 )
 
-STRATEGIES: list[LockStrategy] = ["pessimistic", "optimistic"]
+STRATEGIES: list[LockStrategy] = ["pessimistic", "optimistic", "atomic"]
 POLICY = RetryPolicy(max_retries=20, base_delay_ms=5)
 
 

@@ -142,7 +142,7 @@ async def test_unicode_text_is_stored_as_is(client: AsyncClient) -> None:
     assert (response.json()["sku"], response.json()["name"]) == ("ÇÃO-✓", "caneca 🍵")
 
 
-@pytest.fixture(params=["pessimistic", "optimistic"])
+@pytest.fixture(params=["pessimistic", "optimistic", "atomic"])
 async def strategy_client(request: pytest.FixtureRequest) -> AsyncIterator[AsyncClient]:
     strategy: LockStrategy = request.param
     app = create_app(Settings(database_url=TEST_DATABASE_URL, lock_strategy=strategy))
