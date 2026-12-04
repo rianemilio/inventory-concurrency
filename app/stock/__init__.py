@@ -1,4 +1,5 @@
 from app.config import LockStrategy
+from app.stock.atomic import AtomicStockReserver
 from app.stock.base import StockReserver
 from app.stock.optimistic import OptimisticStockReserver
 from app.stock.pessimistic import PessimisticStockReserver
@@ -12,3 +13,5 @@ def build_reserver(strategy: LockStrategy) -> StockReserver:
             return PessimisticStockReserver()
         case "optimistic":
             return OptimisticStockReserver()
+        case "atomic":
+            return AtomicStockReserver()

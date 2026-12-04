@@ -16,3 +16,19 @@ def test_settings_reject_invalid_pool_size(monkeypatch: pytest.MonkeyPatch) -> N
 
     with pytest.raises(ValueError):
         Settings()
+
+
+@pytest.mark.parametrize("strategy", ["pessimistic", "optimistic", "atomic"])
+def test_settings_accept_every_lock_strategy(
+    monkeypatch: pytest.MonkeyPatch, strategy: str
+) -> None:
+    monkeypatch.setenv("LOCK_STRATEGY", strategy)
+
+    assert Settings().lock_strategy == strategy
+
+
+def test_settings_reject_an_unknown_lock_strategy(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LOCK_STRATEGY", "naive")  # the unsafe one must not be selectable
+
+    with pytest.raises(ValueError):
+        Settings()

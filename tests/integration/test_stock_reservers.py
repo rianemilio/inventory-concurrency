@@ -1,5 +1,6 @@
 """Both strategies must honor the same contract; only their concurrency behavior differs."""
 
+import asyncio
 from decimal import Decimal
 
 import pytest
@@ -19,9 +20,10 @@ from app.domain.limits import MAX_INT32
 from app.domain.models import Order, OrderItem, Product, StockMovement
 from app.services.products import create_product
 from app.stock import build_reserver
+from app.stock.atomic import AtomicStockReserver
 from app.stock.optimistic import OptimisticStockReserver
 
-STRATEGIES: list[LockStrategy] = ["pessimistic", "optimistic"]
+STRATEGIES: list[LockStrategy] = ["pessimistic", "optimistic", "atomic"]
 
 
 async def _setup(session: AsyncSession, *quantities: int) -> tuple[int, list[int]]:
@@ -216,3 +218,26 @@ async def test_optimistic_detects_a_concurrent_change_as_conflict(
 
     assert raised.value.product_id == a
     assert await _state(session, a) == (9, 1)  # only the competitor's change survived
+
+
+async def test_atomic_waits_for_a_concurrent_reservation_instead_of_conflicting(
+    session: AsyncSession, app_sessionmaker: async_sessionmaker[AsyncSession]
+) -> None:
+    """Where the optimistic strategy gets a conflict and must retry, the atomic one just
+    waits for the row lock and then succeeds on the first try: no version to lose."""
+    order_id, (a,) = await _setup(session, 10)
+    reserver = AtomicStockReserver()
+    await session.rollback()
+
+    async def competitor() -> None:
+        async with app_sessionmaker() as other, other.begin():
+            await reserver.reserve(other, order_id, _items(order_id, {a: 3}))
+
+    async with session.begin():
+        await reserver.reserve(session, order_id, _items(order_id, {a: 2}))  # holds the row lock
+        task = asyncio.create_task(competitor())
+        await asyncio.sleep(0.3)
+        assert not task.done()  # it is waiting for us, not failing
+    await asyncio.wait_for(task, 10)  # our commit released the lock
+
+    assert await _state(session, a) == (5, 2)  # both debits applied, nothing lost
