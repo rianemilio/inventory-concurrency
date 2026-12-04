@@ -201,7 +201,8 @@ Uma única página (HTML e JavaScript puros, sem build) para ver a corrida acont
 só ler sobre ela:
 
 ```bash
-ENABLE_DEMO=true make run        # depois abra http://localhost:8000/demo
+ENABLE_DEMO=true make up         # ou: ENABLE_DEMO=true make run
+# depois abra http://localhost:8000/demo
 ```
 
 Escolha a estratégia, o estoque inicial e o número de pedidos simultâneos (padrão: 100

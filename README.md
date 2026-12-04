@@ -201,7 +201,8 @@ A single page (plain HTML and JavaScript, no build step) to watch the race happe
 of reading about it:
 
 ```bash
-ENABLE_DEMO=true make run        # then open http://localhost:8000/demo
+ENABLE_DEMO=true make up         # or: ENABLE_DEMO=true make run
+# then open http://localhost:8000/demo
 ```
 
 Pick a strategy, the initial stock and the number of simultaneous orders (default: 100

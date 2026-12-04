@@ -5,6 +5,16 @@ services:
       - "8000:8000"
     environment:
       DATABASE_URL: postgresql+asyncpg://estoque:estoque@db:5432/estoque
+      # Pass-through of the settings documented in the README, so that for example
+      # `LOCK_STRATEGY=optimistic ENABLE_DEMO=true make up` works. Defaults match config.py.
+      LOCK_STRATEGY: ${LOCK_STRATEGY:-pessimistic}
+      MAX_RETRIES: ${MAX_RETRIES:-20}
+      RETRY_BASE_DELAY_MS: ${RETRY_BASE_DELAY_MS:-5}
+      DB_POOL_SIZE: ${DB_POOL_SIZE:-10}
+      DB_MAX_OVERFLOW: ${DB_MAX_OVERFLOW:-10}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      LOG_FORMAT: ${LOG_FORMAT:-json}
+      ENABLE_DEMO: ${ENABLE_DEMO:-false}
     depends_on:
       db:
         condition: service_healthy
