@@ -1,3 +1,4 @@
+from datetime import datetime
 from decimal import Decimal
 from typing import Annotated
 
@@ -5,7 +6,9 @@ from fastapi import APIRouter, Depends, Query, Response, status
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.deps import StockServiceDep
 from app.db.session import get_session
+from app.domain.enums import MovementReason
 from app.services import products as service
 
 router = APIRouter(prefix="/products", tags=["products"])
@@ -41,6 +44,21 @@ class ProductRead(BaseModel):
     available_quantity: int
     version: int
     active: bool
+
+
+class RestockRequest(BaseModel):
+    quantity: Annotated[int, Field(gt=0)]
+
+
+class MovementRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    product_id: int
+    delta: int
+    reason: MovementReason
+    order_id: int | None
+    created_at: datetime
 
 
 @router.post("", status_code=status.HTTP_201_CREATED)
@@ -79,3 +97,21 @@ async def update_product(product_id: int, body: ProductUpdate, session: SessionD
 async def delete_product(product_id: int, session: SessionDep) -> Response:
     await service.deactivate_product(session, product_id)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.post("/{product_id}/restock")
+async def restock_product(
+    product_id: int, body: RestockRequest, stock: StockServiceDep
+) -> ProductRead:
+    return ProductRead.model_validate(await stock.restock(product_id, body.quantity))
+
+
+@router.get("/{product_id}/movements")
+async def list_movements(
+    product_id: int,
+    stock: StockServiceDep,
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+    offset: Annotated[int, Query(ge=0)] = 0,
+) -> list[MovementRead]:
+    movements = await stock.movements(product_id, limit=limit, offset=offset)
+    return [MovementRead.model_validate(m) for m in movements]
