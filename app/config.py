@@ -23,3 +23,6 @@ class Settings(BaseSettings):
     # backoff (base delay doubles each time, capped) and full jitter.
     max_retries: int = 20
     retry_base_delay_ms: float = 5.0
+
+    log_level: str = "INFO"
+    log_format: Literal["json", "text"] = "json"

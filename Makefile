@@ -15,7 +15,7 @@ down: ## Stop containers
 
 run: ## Run the API locally with auto-reload (needs the `db` service running)
 	uv run alembic upgrade head
-	uv run uvicorn app.main:create_app --factory --reload
+	uv run uvicorn app.main:create_app --factory --reload --no-access-log
 
 migrate: ## Apply migrations to the development database
 	uv run alembic upgrade head
