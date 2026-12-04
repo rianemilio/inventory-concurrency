@@ -10,7 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from app.domain.enums import MovementReason, OrderStatus
 from app.domain.errors import OrderFailedError
-from app.domain.models import Order, Product, StockMovement
+from app.domain.models import Order, OrderItem, Product, StockMovement
 from app.services.orders import OrderDetails, OrderLine, OrderService
 from app.services.products import create_product
 
@@ -94,3 +94,27 @@ def failures(results: Sequence[PlaceResult]) -> list[OrderFailedError]:
         elif isinstance(result, BaseException):
             raise result
     return found
+
+
+async def insert_order(
+    sessionmaker: async_sessionmaker[AsyncSession],
+    lines: Sequence[tuple[int, int]],
+    status: OrderStatus = OrderStatus.PENDING,
+) -> int:
+    """Insert an order (default PENDING) without touching stock, as Tx1 would.
+
+    Lets tests hold an order in a state the public API passes through too quickly to catch."""
+    async with sessionmaker() as session, session.begin():
+        order = Order(status=status)
+        session.add(order)
+        await session.flush()
+        session.add_all(
+            OrderItem(
+                order_id=order.id,
+                product_id=product_id,
+                quantity=quantity,
+                unit_price=Decimal("10"),
+            )
+            for product_id, quantity in lines
+        )
+        return order.id
