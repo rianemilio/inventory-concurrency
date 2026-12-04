@@ -5,14 +5,9 @@ from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.domain.enums import MovementReason
-from app.domain.errors import (
-    InsufficientStockError,
-    OptimisticConflictError,
-    ProductNotFoundError,
-    StockLimitExceededError,
-)
-from app.domain.limits import MAX_INT32
+from app.domain.errors import InsufficientStockError, OptimisticConflictError
 from app.domain.models import OrderItem, Product, StockMovement
+from app.stock.increment import add_stock
 
 
 class _Snapshot(NamedTuple):
@@ -78,7 +73,7 @@ class OptimisticStockReserver:
         # Adding stock back cannot lose an update: `qty = qty + :q` is atomic, so no version
         # predicate is needed. The only thing that can stop it is the INTEGER limit.
         for item in items:
-            await _add(session, item.product_id, item.quantity)
+            await add_stock(session, item.product_id, item.quantity)
             session.add(
                 StockMovement(
                     product_id=item.product_id,
@@ -89,26 +84,10 @@ class OptimisticStockReserver:
             )
 
     async def restock(self, session: AsyncSession, product_id: int, quantity: int) -> None:
-        await _add(session, product_id, quantity)  # same reasoning as release
+        await add_stock(session, product_id, quantity)  # same reasoning as release
         session.add(
             StockMovement(product_id=product_id, delta=quantity, reason=MovementReason.RESTOCK)
         )
-
-
-async def _add(session: AsyncSession, product_id: int, quantity: int) -> None:
-    updated = await session.scalar(
-        update(Product)
-        .where(Product.id == product_id, Product.available_quantity <= MAX_INT32 - quantity)
-        .values(
-            available_quantity=Product.available_quantity + quantity, version=Product.version + 1
-        )
-        .returning(Product.id)
-    )
-    if updated is None:  # no row: the product does not exist, or the sum would overflow
-        exists = await session.scalar(select(Product.id).where(Product.id == product_id))
-        if exists is None:
-            raise ProductNotFoundError(product_id)
-        raise StockLimitExceededError(product_id)
 
 
 async def _read(session: AsyncSession, product_id: int) -> _Snapshot:
