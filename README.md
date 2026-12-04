@@ -69,8 +69,8 @@ curl -X POST localhost:8000/orders -H 'content-type: application/json' \
 | `DELETE /products/{id}` | Soft delete (`active = false`), idempotent |
 | `POST /products/{id}/restock` | Add incoming stock (`RESTOCK` movement) |
 | `GET /products/{id}/movements` | Stock ledger, newest first, paginated |
-| `POST /orders` | Place an order. `201` when confirmed; `409` with `order_id`, `status`, `reason`, `product_id` when it was recorded as `FAILED`; `422` for invalid requests |
-| `GET /orders/{id}` | Order with items (price snapshot) and total |
+| `POST /orders` | Place an order. `201` when confirmed; `409` with `order_id`, `status`, `reason`, `product_id` when it was recorded as `FAILED`; `422` for invalid requests. Accepts an `Idempotency-Key` header, see [Idempotency](#idempotency) |
+| `GET /orders/{id}` | Order with items (price snapshot) and total; a failed order also shows `failure_reason` and `failure_product_id` |
 | `POST /orders/{id}/cancel` | Cancel a `PENDING` or `CONFIRMED` order (stock is returned); `409` otherwise |
 
 ## How an order is processed
@@ -104,6 +104,51 @@ the customer tried, so the `PENDING` row is committed first (Tx1) and the failur
 written after Tx2's rollback (Tx3). The price snapshot (`unit_price`) keeps old orders
 intact when a product's price changes later.
 
+### Idempotency
+
+A client that retries after a timeout must not create a second order. `POST /orders` accepts an
+`Idempotency-Key` header (1 to 128 characters of `A-Z a-z 0-9 . _ : -`; a UUID is the usual
+choice). What a repeated key answers:
+
+| Same key, and... | Answer |
+|---|---|
+| the original order was confirmed or cancelled | `201` with that order as it is now, plus `Idempotent-Replayed: true` |
+| the original order failed (stock, payment) | the same `409` (same `order_id`, `reason`, `product_id`) plus `Idempotent-Replayed: true`; no second `FAILED` order |
+| the original request is still running | `409` with `Retry-After: 1` |
+| different items | `422`, nothing changes |
+
+How it stays correct under concurrency: the key is inserted in the **same transaction as the
+order** (Tx1) with `INSERT ... ON CONFLICT DO NOTHING`. So a key never exists without its order,
+a crash cannot leave one pointing at nothing, and two simultaneous requests cannot both claim
+it: the second waits for the first to commit and is then told it lost. The answer is derived from
+the order, not stored, so it cannot drift from the truth. A request that Tx1 rejects (an unknown
+or duplicated product) does not consume the key, and an unexpected error (a database failure)
+releases it, since the order is closed and nothing was reserved: the retry starts over.
+
+Things to know: keys are global, because the project has no accounts, so clients should use
+random keys (a UUID). To try again after a failure, send a **new** key: a failure is the
+recorded answer for its key, even if stock comes back later. Keys are forgotten after
+`IDEMPOTENCY_TTL_HOURS` (24 by default). Only `POST /orders` is covered.
+
+### Orders left PENDING
+
+Tx1 commits the order as `PENDING` before Tx2 starts, so a crash in between would leave it that
+way forever. A background task, the *reaper*, started with the app, runs every
+`REAPER_INTERVAL_SECONDS` (60) and marks the orders still `PENDING` after
+`PENDING_TIMEOUT_SECONDS` (300) as `FAILED` with an `Expired: ...` reason.
+
+- **No stock is given back**: stock is only taken inside Tx2, in the transaction that confirms
+  the order, so a `PENDING` order never reserved anything.
+- **It never expires an order that is being processed.** It selects with
+  `FOR UPDATE SKIP LOCKED`: an order that a Tx2 or a cancellation holds is skipped, and several
+  reapers (several workers) never take the same order. If a slow Tx2 does arrive after the
+  expiry, it finds the order no longer `PENDING` and aborts without taking stock.
+- **The timeout must be longer than the slowest legitimate Tx2**, retries included.
+- **It expires orders instead of finishing them**: the client that created the order is long
+  gone, and charging it later would surprise them.
+
+The same task deletes idempotency keys older than the TTL.
+
 ### Data model
 
 ```mermaid
@@ -112,6 +157,8 @@ erDiagram
     orders ||--|{ order_items : contains
     products ||--o{ stock_movements : "ledger of"
     orders |o--o{ stock_movements : "caused by"
+    orders ||--o| idempotency_keys : "has key"
+    products |o--o{ orders : "failed on"
     products {
         bigint id PK
         varchar sku UK
@@ -125,6 +172,7 @@ erDiagram
         bigint id PK
         varchar status "PENDING CONFIRMED CANCELLED FAILED"
         varchar failure_reason
+        bigint failure_product_id FK
         timestamptz created_at
         timestamptz updated_at
     }
@@ -139,6 +187,12 @@ erDiagram
         bigint product_id FK
         int delta "CHECK <> 0"
         varchar reason "INITIAL RESTOCK ORDER CANCELLATION"
+        bigint order_id FK
+        timestamptz created_at
+    }
+    idempotency_keys {
+        varchar key PK "chosen by the client"
+        varchar request_hash "sha256 of the items"
         bigint order_id FK
         timestamptz created_at
     }
@@ -318,6 +372,10 @@ Environment variables (or a `.env` file, see `.env.example`):
 | `MAX_RETRIES` | 20 | Extra attempts after a transient conflict |
 | `RETRY_BASE_DELAY_MS` | 5 | Backoff base (doubles each retry, capped at 250 ms) |
 | `LOG_LEVEL`, `LOG_FORMAT` | `INFO`, `json` | `json` or `text` |
+| `REAPER_ENABLED` | `true` | Run the background task that expires stuck orders and old idempotency keys |
+| `REAPER_INTERVAL_SECONDS` | 60 | How often it runs |
+| `PENDING_TIMEOUT_SECONDS` | 300 | Age after which a `PENDING` order is expired (longer than the slowest Tx2) |
+| `IDEMPOTENCY_TTL_HOURS` | 24 | How long an `Idempotency-Key` is remembered |
 | `ENABLE_DEMO` | `false` | Serve `/demo` and `POST /demo/run` (local demonstrations only) |
 
 ## Observability
@@ -334,7 +392,8 @@ outcome.
 app/
   api/        HTTP layer: routers, central error handling, middleware, dependencies
   domain/     models, enums, domain errors
-  services/   OrderService (Tx1/Tx2/Tx3, cancel), StockService (restock, history), products
+  services/   OrderService (Tx1/Tx2/Tx3, cancel, idempotency), StockService (restock, history),
+              reaper (expires stuck orders), products
   stock/      StockReserver interface, pessimistic, optimistic and atomic strategies
   payment/    PaymentGateway interface and a fake implementation
   demo/       burst runner, the naive strategy and the demo page (ENABLE_DEMO)
@@ -351,11 +410,13 @@ These are deliberate scope cuts, not oversights:
 - **The payment runs inside Tx2**, while the row locks are held, so a slow provider holds
   up other orders for the same products. A real system would reserve, release the locks,
   charge, and confirm or compensate. Also, a retry after the charge (deadlock or
-  serialization failure) would charge again; a real gateway needs idempotency keys.
-- **An order can stay `PENDING` forever** if the process dies between Tx1 and Tx2. There is
-  no background job to expire or finish such orders.
-- **No idempotency on `POST /orders`:** a client that retries after a timeout creates a
-  second order.
+  serialization failure) would charge again, and so would a Tx2 that dies after charging: the
+  charge itself needs an idempotency key (the order id would do), and nothing refunds it.
+- **Stuck orders are expired, not finished.** The reaper marks them `FAILED`; it never
+  completes them, and it cannot refund a charge made by a Tx2 that then died (previous point).
+- **Idempotency covers `POST /orders` only.** A repeated restock adds the stock twice; a
+  repeated cancellation is a `409` (the order is already cancelled), which is safe. Keys are
+  global, since there are no accounts, and are forgotten after 24 hours.
 - **Cancelling does not refund the payment;** the gateway only has `charge`.
 - **A single hot row is a throughput ceiling for every strategy:** they serialize on it
   (by waiting, or by retrying in the optimistic case). Sharding the stock of very hot products would be

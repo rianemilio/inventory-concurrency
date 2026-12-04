@@ -69,8 +69,8 @@ curl -X POST localhost:8000/orders -H 'content-type: application/json' \
 | `DELETE /products/{id}` | Soft delete (`active = false`), idempotente |
 | `POST /products/{id}/restock` | Entrada de estoque (movimento `RESTOCK`) |
 | `GET /products/{id}/movements` | Ledger do estoque, do mais novo ao mais antigo, paginado |
-| `POST /orders` | Cria um pedido. `201` se confirmado; `409` com `order_id`, `status`, `reason`, `product_id` se foi registrado como `FAILED`; `422` para requisições inválidas |
-| `GET /orders/{id}` | Pedido com itens (preço congelado) e total |
+| `POST /orders` | Cria um pedido. `201` se confirmado; `409` com `order_id`, `status`, `reason`, `product_id` se foi registrado como `FAILED`; `422` para requisições inválidas. Aceita o cabeçalho `Idempotency-Key`, veja [Idempotência](#idempotência) |
+| `GET /orders/{id}` | Pedido com itens (preço congelado) e total; um pedido falho mostra também `failure_reason` e `failure_product_id` |
 | `POST /orders/{id}/cancel` | Cancela um pedido `PENDING` ou `CONFIRMED` (o estoque volta); `409` nos demais casos |
 
 ## Como um pedido é processado
@@ -104,6 +104,53 @@ cliente tentou, então a linha `PENDING` é commitada primeiro (Tx1) e a falha �
 depois do rollback da Tx2 (Tx3). O preço congelado (`unit_price`) mantém os pedidos antigos
 intactos quando o preço de um produto muda depois.
 
+### Idempotência
+
+Um cliente que tenta de novo depois de um timeout não pode criar um segundo pedido. O
+`POST /orders` aceita o cabeçalho `Idempotency-Key` (de 1 a 128 caracteres de
+`A-Z a-z 0-9 . _ : -`; um UUID é a escolha usual). O que uma chave repetida responde:
+
+| Mesma chave, e... | Resposta |
+|---|---|
+| o pedido original foi confirmado ou cancelado | `201` com esse pedido como ele está agora, mais `Idempotent-Replayed: true` |
+| o pedido original falhou (estoque, pagamento) | o mesmo `409` (mesmos `order_id`, `reason`, `product_id`) mais `Idempotent-Replayed: true`; nenhum segundo pedido `FAILED` |
+| a requisição original ainda está rodando | `409` com `Retry-After: 1` |
+| itens diferentes | `422`, nada muda |
+
+Como ela se mantém correta sob concorrência: a chave é inserida na **mesma transação do
+pedido** (Tx1) com `INSERT ... ON CONFLICT DO NOTHING`. Assim uma chave nunca existe sem o seu
+pedido, uma queda não deixa uma chave apontando para o nada, e duas requisições simultâneas não
+conseguem reivindicá-la: a segunda espera a primeira commitar e depois fica sabendo que perdeu.
+A resposta é derivada do pedido, não guardada, então não pode divergir da verdade. Uma
+requisição que a Tx1 rejeita (produto desconhecido ou duplicado) não consome a chave, e um erro
+inesperado (uma falha do banco) a libera, já que o pedido está fechado e nada foi reservado: o
+retry recomeça do zero.
+
+O que vale saber: as chaves são globais, porque o projeto não tem contas, então os clientes
+devem usar chaves aleatórias (um UUID). Para tentar de novo depois de uma falha, envie uma
+chave **nova**: a falha é a resposta registrada para a sua chave, mesmo que o estoque volte
+depois. As chaves são esquecidas depois de `IDEMPOTENCY_TTL_HOURS` (24 por padrão). Só o
+`POST /orders` é coberto.
+
+### Pedidos que ficaram PENDING
+
+A Tx1 commita o pedido como `PENDING` antes de a Tx2 começar, então uma queda no meio o deixaria
+assim para sempre. Uma tarefa em segundo plano, o *reaper*, iniciada com a aplicação, roda a
+cada `REAPER_INTERVAL_SECONDS` (60) e marca como `FAILED`, com um motivo `Expired: ...`, os
+pedidos que continuam `PENDING` depois de `PENDING_TIMEOUT_SECONDS` (300).
+
+- **Nenhum estoque é devolvido**: o estoque só é tirado dentro da Tx2, na transação que
+  confirma o pedido, então um pedido `PENDING` nunca reservou nada.
+- **Ele nunca expira um pedido que está sendo processado.** Seleciona com
+  `FOR UPDATE SKIP LOCKED`: um pedido que uma Tx2 ou um cancelamento está segurando é pulado, e
+  vários reapers (vários workers) nunca pegam o mesmo pedido. Se uma Tx2 lenta chegar depois da
+  expiração, ela encontra o pedido não mais `PENDING` e aborta sem tirar estoque.
+- **O timeout precisa ser maior que a Tx2 legítima mais lenta**, retries incluídos.
+- **Ele expira os pedidos em vez de terminá-los**: o cliente que criou o pedido já foi embora,
+  e cobrá-lo depois o surpreenderia.
+
+A mesma tarefa apaga as chaves de idempotência mais antigas que o TTL.
+
 ### Modelo de dados
 
 ```mermaid
@@ -112,6 +159,8 @@ erDiagram
     orders ||--|{ order_items : "contém"
     products ||--o{ stock_movements : "ledger de"
     orders |o--o{ stock_movements : "causado por"
+    orders ||--o| idempotency_keys : "tem chave"
+    products |o--o{ orders : "causou falha em"
     products {
         bigint id PK
         varchar sku UK
@@ -125,6 +174,7 @@ erDiagram
         bigint id PK
         varchar status "PENDING CONFIRMED CANCELLED FAILED"
         varchar failure_reason
+        bigint failure_product_id FK
         timestamptz created_at
         timestamptz updated_at
     }
@@ -139,6 +189,12 @@ erDiagram
         bigint product_id FK
         int delta "CHECK <> 0"
         varchar reason "INITIAL RESTOCK ORDER CANCELLATION"
+        bigint order_id FK
+        timestamptz created_at
+    }
+    idempotency_keys {
+        varchar key PK "escolhida pelo cliente"
+        varchar request_hash "sha256 dos itens"
         bigint order_id FK
         timestamptz created_at
     }
@@ -322,6 +378,10 @@ Variáveis de ambiente (ou um arquivo `.env`, veja `.env.example`):
 | `MAX_RETRIES` | 20 | Tentativas extras depois de um conflito transitório |
 | `RETRY_BASE_DELAY_MS` | 5 | Base do backoff (dobra a cada retry, limitado a 250 ms) |
 | `LOG_LEVEL`, `LOG_FORMAT` | `INFO`, `json` | `json` ou `text` |
+| `REAPER_ENABLED` | `true` | Roda a tarefa que expira pedidos presos e chaves de idempotência antigas |
+| `REAPER_INTERVAL_SECONDS` | 60 | De quanto em quanto tempo ela roda |
+| `PENDING_TIMEOUT_SECONDS` | 300 | Idade a partir da qual um pedido `PENDING` é expirado (maior que a Tx2 mais lenta) |
+| `IDEMPOTENCY_TTL_HOURS` | 24 | Por quanto tempo uma `Idempotency-Key` é lembrada |
 | `ENABLE_DEMO` | `false` | Serve `/demo` e `POST /demo/run` (só para demonstrações locais) |
 
 ## Observabilidade
@@ -337,7 +397,8 @@ modo que um pedido pode ser seguido da requisição até os retries e o resultad
 app/
   api/        camada HTTP: routers, tratamento central de erros, middleware, dependências
   domain/     modelos, enums, erros de domínio
-  services/   OrderService (Tx1/Tx2/Tx3, cancelamento), StockService (restock, histórico), produtos
+  services/   OrderService (Tx1/Tx2/Tx3, cancelamento, idempotência), StockService (restock,
+              histórico), reaper (expira pedidos presos), produtos
   stock/      interface StockReserver, estratégias pessimista, otimista e atômica
   payment/    interface PaymentGateway e uma implementação simulada
   demo/       runner de rajadas, a estratégia ingênua e a página de demonstração (ENABLE_DEMO)
@@ -354,12 +415,15 @@ São cortes de escopo deliberados, não descuidos:
 - **O pagamento roda dentro da Tx2**, com os locks das linhas seguros, então um provedor
   lento atrasa outros pedidos dos mesmos produtos. Um sistema real reservaria, soltaria os
   locks, cobraria e confirmaria ou compensaria. Além disso, um retry depois da cobrança
-  (deadlock ou falha de serialização) cobraria de novo; um gateway real precisa de chaves de
-  idempotência.
-- **Um pedido pode ficar `PENDING` para sempre** se o processo morrer entre a Tx1 e a Tx2.
-  Não há job em segundo plano para expirar ou terminar esses pedidos.
-- **Sem idempotência em `POST /orders`:** um cliente que tenta de novo depois de um timeout
-  cria um segundo pedido.
+  (deadlock ou falha de serialização) cobraria de novo, e o mesmo vale para uma Tx2 que morre
+  depois de cobrar: a própria cobrança precisa de uma chave de idempotência (o id do pedido
+  serviria), e nada a estorna.
+- **Pedidos presos são expirados, não terminados.** O reaper os marca `FAILED`; nunca os
+  completa, e não consegue estornar uma cobrança feita por uma Tx2 que depois morreu (ponto
+  anterior).
+- **A idempotência cobre só o `POST /orders`.** Um restock repetido soma o estoque duas
+  vezes; um cancelamento repetido é um `409` (o pedido já está cancelado), o que é seguro. As
+  chaves são globais, já que não há contas, e são esquecidas depois de 24 horas.
 - **Cancelar não estorna o pagamento;** o gateway só tem `charge`.
 - **Uma única linha muito disputada é um teto de vazão para toda estratégia:** elas
   serializam nela (esperando, ou repetindo no caso da otimista). Fragmentar o estoque dos produtos
