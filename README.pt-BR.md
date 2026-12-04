@@ -1,15 +1,272 @@
 # Estoque
 
-API de gestão de estoque com foco em **concorrência e consistência**: o estoque nunca fica
-negativo, pedidos com vários itens são atômicos e toda alteração de estoque é auditável.
+API de gestão de estoque com foco em **concorrência e consistência**. O estoque nunca fica
+negativo, pedidos com vários itens são atômicos, toda alteração de estoque fica registrada
+num ledger auditável, e duas estratégias de lock (pessimista e otimista) podem ser comparadas
+com os mesmos testes e o mesmo benchmark.
 
-> Em construção. O README completo (arquitetura, comparação das estratégias de lock,
-> trade-offs, limitações conhecidas) vem na fase final. English version: [README.md](README.md).
+English version: [README.md](README.md).
+
+**Stack:** Python 3.12, FastAPI, SQLAlchemy 2.0 (async), asyncpg, PostgreSQL 16, Alembic,
+pytest, Ruff, Pyright (strict).
+
+## O problema
+
+Cem clientes clicam em "comprar" nas últimas dez unidades ao mesmo tempo. Uma implementação
+ingênua de ler, checar e gravar lê `10` nas cem requisições, aceita todas e grava um número
+errado: a loja vendeu estoque que não tinha. Este projeto existe para mostrar como evitar
+isso, como provar com testes de concorrência reais e quanto cada solução custa.
+
+O repositório inclui o *próprio bug* como experimento de controle
+(`tests/support/naive_reserver.py`, nunca ligado à aplicação): o mesmo teste de concorrência
+que passa nas duas estratégias falha para a ingênua, porque ela confirma mais pedidos do que
+havia unidades.
 
 ## Início rápido
 
 ```bash
-docker compose up --build      # ou podman-compose; API em http://localhost:8000 (docs em /docs), roda as migrations
-make install                   # dependências de desenvolvimento (requer uv)
-make lint typecheck test       # o que o CI roda
+make up                  # API + bancos, roda as migrations (Docker ou Podman, detectado sozinho)
+# API em http://localhost:8000, documentação interativa em /docs
+
+make install             # dependências de desenvolvimento (requer uv)
+make check               # lint + tipagem estrita + todos os testes (o que o CI roda)
+make bench               # compara as duas estratégias de lock na sua máquina
 ```
+
+Tudo precisa de um motor de contêineres para o PostgreSQL. O `make` usa `docker compose`
+quando existe `docker` e `podman-compose` caso contrário. Os testes rodam contra um
+**PostgreSQL de verdade** (nunca SQLite: o comportamento dos locks é diferente) na porta
+5433, num banco descartável em tmpfs.
+
+Exemplo:
+
+```bash
+curl -X POST localhost:8000/products -H 'content-type: application/json' \
+  -d '{"sku": "MUG-1", "name": "Caneca", "price": "9.90", "initial_quantity": 10}'
+
+curl -X POST localhost:8000/orders -H 'content-type: application/json' \
+  -d '{"items": [{"product_id": 1, "quantity": 3}]}'
+```
+
+## API
+
+| Método e rota | Descrição |
+|---|---|
+| `GET /health` | Liveness mais uma checagem do banco |
+| `POST /products` | Cria um produto; `initial_quantity` vira um movimento `INITIAL`. `409` se o SKU já existe |
+| `GET /products` | Lista (só ativos por padrão; `include_inactive`, `limit`, `offset`) |
+| `GET /products/{id}` | Um produto (inclusive inativo) |
+| `PATCH /products/{id}` | Altera `name`, `price`, `active`. Estoque e SKU são rejeitados com `422` |
+| `DELETE /products/{id}` | Soft delete (`active = false`), idempotente |
+| `POST /products/{id}/restock` | Entrada de estoque (movimento `RESTOCK`) |
+| `GET /products/{id}/movements` | Ledger do estoque, do mais novo ao mais antigo, paginado |
+| `POST /orders` | Cria um pedido. `201` se confirmado; `409` com `order_id`, `status`, `reason`, `product_id` se foi registrado como `FAILED`; `422` para requisições inválidas |
+| `GET /orders/{id}` | Pedido com itens (preço congelado) e total |
+| `POST /orders/{id}/cancel` | Cancela um pedido `PENDING` ou `CONFIRMED` (o estoque volta); `409` nos demais casos |
+
+## Como um pedido é processado
+
+```mermaid
+sequenceDiagram
+    participant C as Cliente
+    participant S as OrderService
+    participant DB as PostgreSQL
+    C->>S: POST /orders
+    Note over S: valida (duplicados, quantidade)
+    S->>DB: Tx1: confere produtos, INSERT pedido PENDING + itens (preço congelado)
+    DB-->>S: commit
+    loop retry em conflito transitório (até 20, backoff + jitter)
+        S->>DB: Tx2: SELECT pedido FOR UPDATE
+        S->>DB: reserva estoque (estratégia) + movimentos ORDER
+        S->>DB: cobra o pagamento, pedido = CONFIRMED
+    end
+    alt Tx2 commitou
+        S-->>C: 201 CONFIRMED
+    else sem estoque / pagamento recusado / retries esgotados
+        Note over DB: Tx2 sofreu rollback: nada foi reservado
+        S->>DB: Tx3: pedido = FAILED + motivo
+        S-->>C: 409 FAILED (order_id, reason, product_id)
+    end
+```
+
+Por que **três** transações e não uma? Se uma única transação sofresse rollback depois de
+uma falha, o pedido `FAILED` seria desfeito junto. Queremos um registro durável do que o
+cliente tentou, então a linha `PENDING` é commitada primeiro (Tx1) e a falha é gravada
+depois do rollback da Tx2 (Tx3). O preço congelado (`unit_price`) mantém os pedidos antigos
+intactos quando o preço de um produto muda depois.
+
+### Modelo de dados
+
+```mermaid
+erDiagram
+    products ||--o{ order_items : "vendido em"
+    orders ||--|{ order_items : contem
+    products ||--o{ stock_movements : "ledger de"
+    orders |o--o{ stock_movements : "causado por"
+    products {
+        bigint id PK
+        varchar sku UK
+        numeric price "CHECK >= 0"
+        int available_quantity "CHECK >= 0"
+        int version "lock otimista"
+        bool active "soft delete"
+    }
+    orders {
+        bigint id PK
+        varchar status "PENDING CONFIRMED CANCELLED FAILED"
+        varchar failure_reason
+    }
+    order_items {
+        bigint order_id PK
+        bigint product_id PK
+        int quantity "CHECK > 0"
+        numeric unit_price "preco congelado"
+    }
+    stock_movements {
+        bigint id PK
+        bigint product_id FK
+        int delta "CHECK <> 0"
+        varchar reason "INITIAL RESTOCK ORDER CANCELLATION"
+        bigint order_id FK
+    }
+```
+
+**Invariante:** para cada produto, `SUM(stock_movements.delta) = available_quantity`, e uma
+alteração de estoque e o seu movimento são sempre gravados na mesma transação. Os testes
+conferem isso de três formas independentes (a coluna, a soma do ledger, e entradas menos a
+quantidade dos pedidos `CONFIRMED` calculada a partir de `order_items`).
+
+O banco é a última linha de defesa, independente do código da aplicação: restrições `CHECK`
+rejeitam estoque negativo, preço negativo, movimento vazio e quantidade não positiva, e a
+chave primária composta de `order_items` rejeita o mesmo produto duas vezes no mesmo pedido.
+
+## Estratégias de lock
+
+Escolha com `LOCK_STRATEGY=pessimistic|optimistic`. As duas implementam a mesma interface
+`StockReserver` (`reserve`, `release`, `restock`) e passam nos mesmos testes.
+
+**Pessimista** (padrão): `SELECT ... FOR UPDATE` em todos os produtos do pedido, depois
+confere e debita. Pedidos concorrentes para um produto fazem fila no lock da linha, então a
+conferência e o débito nunca se intercalam. Simples e sempre correta; o custo é esperar
+enquanto outro segura o lock.
+
+**Otimista**: sem locks enquanto decide. Lê `(quantidade, versão)` e executa um único
+comando atômico:
+
+```sql
+UPDATE products SET available_quantity = available_quantity - :q, version = version + 1
+WHERE id = :id AND version = :seen_version AND available_quantity >= :q
+```
+
+Zero linhas atualizadas significa que alguém alterou o produto antes. O código relê para
+separar falta real de estoque (falha de negócio, nunca repetida) de corrida perdida (a Tx2
+inteira é refeita depois de um backoff exponencial com jitter total, até `MAX_RETRIES`
+vezes).
+
+**Evitar deadlock:** a linha do pedido é sempre travada primeiro, depois os produtos em ordem
+crescente de id. Pedidos `(A, B)` e `(B, A)` fazem fila em vez de travar um ao outro (há um
+teste com 100 deles ao mesmo tempo).
+
+### Benchmark
+
+`make bench`: 100 pedidos simultâneos de uma unidade num único produto, mediana de 3
+execuções. Medido numa máquina de 8 núcleos com WSL2 e PostgreSQL 16 no Podman; trate os
+números absolutos como indicativos e as proporções como a parte interessante.
+
+| Cenário | Estratégia | Tempo | Confirmados | Sem estoque | Contenção | Retries |
+|---|---|---|---|---|---|---|
+| 100 pedidos, estoque 10 | pessimista | 603 ms | 10 | 90 | 0 | 0 |
+| 100 pedidos, estoque 10 | otimista | 1191 ms | 10 | 90 | 0 | 175 |
+| 100 pedidos, estoque 100 | pessimista | 805 ms | 100 | 0 | 0 | 0 |
+| 100 pedidos, estoque 100 | otimista | 4163 ms | 100 | 0 | 0 | 803 |
+
+O que tirar disso:
+
+- As duas estratégias vendem **exatamente** o estoque disponível. A correção não depende da
+  estratégia, só o custo.
+- Com **um produto muito disputado**, a pessimista ganha com folga: esperar na fila sai mais
+  barato do que refazer transações. Quando há estoque de sobra, todo pedido pode ter
+  sucesso, então todo perdedor da otimista tenta de novo (803 retries para 100 pedidos).
+- Esse último caso também é onde a otimista pode **falhar pedidos por contenção**: um pedido
+  pode perder mais corridas do que o limite de retries permite. Não aconteceu na rodada
+  acima, mas aconteceu em uma anterior (3 de 100 pedidos, registrados como `FAILED` com um
+  motivo que *não* é "estoque insuficiente"). O número varia de rodada para rodada.
+- A otimista compensa quando os conflitos são **raros** (muitos produtos, poucos compradores
+  em cada): nenhum lock é segurado e quase todo `UPDATE` funciona de primeira. Este benchmark
+  mede de propósito o oposto, o caso mais difícil.
+
+## Testes
+
+```bash
+make test        # tudo (sobe e migra o banco de teste)
+make test-unit   # só os testes que não precisam de banco
+```
+
+- `tests/unit`: validação, retry e backoff (com relógio e aleatoriedade injetados), logging.
+- `tests/integration`: a API HTTP e as restrições do banco contra um PostgreSQL de verdade.
+- `tests/concurrency`: pedidos realmente simultâneos com um pool de 120 conexões, para que
+  cada pedido tenha a sua própria conexão:
+  - 100 pedidos para 10 unidades nas duas estratégias: exatamente 10 confirmados, 90 falhos
+    por falta de estoque, nenhum `PENDING` sobrando, ledger igual ao estoque;
+  - o reserver ingênuo como experimento de controle (ele vende a mais);
+  - ordem de lock cruzada, cancelamento disputando com a confirmação do mesmo pedido,
+    restock disputando com pedidos, e uma bateria mista seguida da conferência do invariante
+    de três formas;
+  - um teste de ponta a ponta menor via HTTP.
+
+## Configuração
+
+Variáveis de ambiente (ou um arquivo `.env`, veja `.env.example`):
+
+| Variável | Padrão | Significado |
+|---|---|---|
+| `DATABASE_URL` | PostgreSQL local | URL async do SQLAlchemy |
+| `DB_POOL_SIZE`, `DB_MAX_OVERFLOW` | 10, 10 | Pool de conexões |
+| `LOCK_STRATEGY` | `pessimistic` | `pessimistic` ou `optimistic` |
+| `MAX_RETRIES` | 20 | Tentativas extras depois de um conflito transitório |
+| `RETRY_BASE_DELAY_MS` | 5 | Base do backoff (dobra a cada retry, limitado a 250 ms) |
+| `LOG_LEVEL`, `LOG_FORMAT` | `INFO`, `json` | `json` ou `text` |
+
+## Observabilidade
+
+Os logs são um objeto JSON por linha. Toda linha gerada durante uma requisição leva o seu
+`request_id` (tirado de `X-Request-ID` quando o cliente manda um valor razoável, gerado caso
+contrário, e devolvido na resposta), e toda linha sobre um pedido leva o seu `order_id`, de
+modo que um pedido pode ser seguido da requisição até os retries e o resultado.
+
+## Estrutura do projeto
+
+```
+app/
+  api/        camada HTTP: routers, tratamento central de erros, middleware, dependências
+  domain/     modelos, enums, erros de domínio
+  services/   OrderService (Tx1/Tx2/Tx3, cancelamento), StockService (restock, histórico), produtos
+  stock/      interface StockReserver, estratégias pessimista e otimista
+  payment/    interface PaymentGateway e uma implementação simulada
+  db/         engine e sessões, retry com backoff
+migrations/   Alembic
+scripts/      benchmark
+tests/        unit, integration, concurrency, support
+```
+
+## Limitações conhecidas
+
+São cortes de escopo deliberados, não descuidos:
+
+- **O pagamento roda dentro da Tx2**, com os locks das linhas seguros, então um provedor
+  lento atrasa outros pedidos dos mesmos produtos. Um sistema real reservaria, soltaria os
+  locks, cobraria e confirmaria ou compensaria. Além disso, um retry depois da cobrança
+  (deadlock ou falha de serialização) cobraria de novo; um gateway real precisa de chaves de
+  idempotência.
+- **Um pedido pode ficar `PENDING` para sempre** se o processo morrer entre a Tx1 e a Tx2.
+  Não há job em segundo plano para expirar ou terminar esses pedidos.
+- **Sem idempotência em `POST /orders`:** um cliente que tenta de novo depois de um timeout
+  cria um segundo pedido.
+- **Cancelar não estorna o pagamento;** o gateway só tem `charge`.
+- **Uma única linha muito disputada é um teto de vazão para as duas estratégias:** elas
+  serializam nela (uma esperando, a outra repetindo). Fragmentar o estoque dos produtos
+  muito disputados seria o próximo passo.
+- **A otimista pode falhar pedidos por contenção** depois de esgotar os retries (veja o
+  benchmark).
+- Sem autenticação, rate limiting, cache ou réplicas de leitura; uma instância de PostgreSQL
+  com isolamento `READ COMMITTED` e locks explícitos.
