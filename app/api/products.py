@@ -8,6 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import StockServiceDep
 from app.api.params import (
+    IdempotencyKeyHeader,
     InitialQuantity,
     Limit,
     Offset,
@@ -112,9 +113,18 @@ async def delete_product(product_id: ProductId, session: SessionDep) -> Response
 
 @router.post("/{product_id}/restock")
 async def restock_product(
-    product_id: ProductId, body: RestockRequest, stock: StockServiceDep
+    product_id: ProductId,
+    body: RestockRequest,
+    stock: StockServiceDep,
+    response: Response,
+    idempotency_key: IdempotencyKeyHeader = None,
 ) -> ProductRead:
-    return ProductRead.model_validate(await stock.restock(product_id, body.quantity))
+    """Add stock. Send an Idempotency-Key header to make retries safe: repeating the request
+    (same key, same product and quantity) does not add the stock a second time."""
+    restocked = await stock.restock(product_id, body.quantity, idempotency_key=idempotency_key)
+    if restocked.replayed:
+        response.headers["Idempotent-Replayed"] = "true"
+    return ProductRead.model_validate(restocked.product)
 
 
 @router.get("/{product_id}/movements")

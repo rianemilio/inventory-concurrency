@@ -17,7 +17,7 @@ from sqlalchemy import delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.domain.enums import OrderStatus
-from app.domain.models import IdempotencyKey, Order
+from app.domain.models import IdempotencyKey, Order, RestockKey
 from app.logging import bind_order
 
 logger = logging.getLogger(__name__)
@@ -73,16 +73,19 @@ async def expire_stuck_orders(
 async def purge_idempotency_keys(
     sessionmaker: async_sessionmaker[AsyncSession], *, older_than: timedelta
 ) -> int:
-    """Forget keys older than `older_than`; return how many. A key outlives the order it
-    points to by design, so that a late retry still gets the answer; after the TTL it is
-    assumed nobody will retry any more."""
+    """Forget the idempotency keys (of orders and of restocks) older than `older_than`; return
+    how many. A key outlives its order by design, so that a late retry still gets the answer;
+    after the TTL it is assumed nobody will retry any more."""
+    purged = 0
     async with sessionmaker() as session, session.begin():
-        deleted = await session.scalars(
-            delete(IdempotencyKey)
-            .where(IdempotencyKey.created_at < func.now() - older_than)
-            .returning(IdempotencyKey.key)
-        )
-        return len(deleted.all())
+        for key_table in (IdempotencyKey, RestockKey):
+            deleted = await session.scalars(
+                delete(key_table)
+                .where(key_table.created_at < func.now() - older_than)
+                .returning(key_table.key)
+            )
+            purged += len(deleted.all())
+    return purged
 
 
 async def run_reaper(

@@ -135,3 +135,23 @@ class IdempotencyKey(Base):
     request_hash: Mapped[str] = mapped_column(String(64))
     order_id: Mapped[int] = mapped_column(ForeignKey("orders.id"))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class RestockKey(Base):
+    """Idempotency key of a restock. Separate from IdempotencyKey because a restock creates no
+    order to point at; the key is scoped to this endpoint.
+
+    It is inserted in the same transaction that adds the stock, so the key exists exactly when
+    the stock was added: there is no "in progress" state, and a failed restock leaves no key."""
+
+    __tablename__ = "restock_idempotency_keys"
+    __table_args__ = (Index("ix_restock_idempotency_keys_created_at", "created_at"),)
+
+    key: Mapped[str] = mapped_column(String(128), primary_key=True)
+    request_hash: Mapped[str] = mapped_column(String(64))
+    # Deliberately NOT a foreign key. An FK makes every insert take a FOR KEY SHARE lock on the
+    # product row, and the pessimistic strategy then asks for FOR UPDATE on that same row: two
+    # transactions each holding a key share and waiting for the other's deadlock (found by the
+    # concurrency tests). The product is checked to exist before the key is claimed.
+    product_id: Mapped[int] = mapped_column(BigInteger)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())

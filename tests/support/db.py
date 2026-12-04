@@ -20,8 +20,8 @@ async def truncate_all(engine: AsyncEngine) -> None:
     async with engine.begin() as conn:
         await conn.execute(
             text(
-                "TRUNCATE idempotency_keys, stock_movements, order_items, orders, products "
-                "RESTART IDENTITY CASCADE"
+                "TRUNCATE restock_idempotency_keys, idempotency_keys, stock_movements, "
+                "order_items, orders, products RESTART IDENTITY CASCADE"
             )
         )
 
