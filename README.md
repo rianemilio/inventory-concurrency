@@ -113,15 +113,18 @@ erDiagram
     products {
         bigint id PK
         varchar sku UK
+        varchar name
         numeric price "CHECK >= 0"
         int available_quantity "CHECK >= 0"
-        int version "optimistic locking"
+        int version "bumped on every stock change"
         bool active "soft delete"
     }
     orders {
         bigint id PK
         varchar status "PENDING CONFIRMED CANCELLED FAILED"
         varchar failure_reason
+        timestamptz created_at
+        timestamptz updated_at
     }
     order_items {
         bigint order_id PK
@@ -135,6 +138,7 @@ erDiagram
         int delta "CHECK <> 0"
         varchar reason "INITIAL RESTOCK ORDER CANCELLATION"
         bigint order_id FK
+        timestamptz created_at
     }
 ```
 
