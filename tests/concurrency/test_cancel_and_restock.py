@@ -10,9 +10,9 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from app.config import LockStrategy
 from app.db.retry import RetryPolicy, retry_async
 from app.domain.enums import OrderStatus
-from app.domain.errors import OrderNotPendingError
+from app.domain.errors import OrderNotCancellableError, OrderNotPendingError
 from app.domain.models import Order
-from app.payment.gateway import FakePaymentGateway
+from app.payment.gateway import FakePaymentGateway, PaymentGateway
 from app.services.orders import OrderDetails, OrderLine, OrderService
 from app.services.stock import StockService
 from app.stock import build_reserver
@@ -24,16 +24,19 @@ from tests.support.db import (
     seed_product,
     stock_report,
 )
+from tests.support.gateways import RecordingPaymentGateway
 
 STRATEGIES: list[LockStrategy] = ["pessimistic", "optimistic", "atomic"]
 POLICY = RetryPolicy(max_retries=20, base_delay_ms=5)
 
 
 def _services(
-    sessionmaker: async_sessionmaker[AsyncSession], strategy: LockStrategy
+    sessionmaker: async_sessionmaker[AsyncSession],
+    strategy: LockStrategy,
+    gateway: PaymentGateway | None = None,
 ) -> tuple[OrderService, StockService]:
     reserver = build_reserver(strategy)
-    orders = OrderService(sessionmaker, FakePaymentGateway(), reserver, POLICY)
+    orders = OrderService(sessionmaker, gateway or FakePaymentGateway(), reserver, POLICY)
     return orders, StockService(sessionmaker, reserver, POLICY)
 
 
@@ -56,7 +59,8 @@ async def test_cancel_racing_the_confirmation_of_the_same_order(
     """Both outcomes are valid: cancel wins (confirmation aborts, stock never moved) or the
     confirmation wins (cancel then returns the stock). What is not valid is a cancelled
     order that keeps the stock, or stock returned for an order that was never confirmed."""
-    orders, _ = _services(sessionmaker, strategy)
+    gateway = RecordingPaymentGateway()
+    orders, _ = _services(sessionmaker, strategy, gateway)
     products = [await seed_product(sessionmaker, f"P{n}", stock=10) for n in range(20)]
     pending = [await insert_order(sessionmaker, [(p, 3)]) for p in products]
 
@@ -76,6 +80,11 @@ async def test_cancel_racing_the_confirmation_of_the_same_order(
     for product in products:
         report = await stock_report(sessionmaker, product)
         assert report.stock == report.ledger == report.expected == 10  # back to the start
+    # The money follows the same two outcomes: an order that was confirmed was charged and then
+    # refunded; one the cancellation beat was never charged, so there is nothing to refund.
+    confirmed_first = 20 - sum(isinstance(r, OrderNotPendingError) for r in results)
+    assert len(gateway.charges) == confirmed_first
+    assert sorted(gateway.refunds) == sorted(gateway.charges)  # every charge refunded, once
 
 
 @pytest.mark.parametrize("strategy", STRATEGIES)
@@ -133,3 +142,27 @@ async def test_invariant_holds_after_a_mixed_battery(
         report = await stock_report(sessionmaker, product)
         assert report.stock >= 0
         assert report.stock == report.ledger == report.expected
+
+
+@pytest.mark.parametrize("strategy", STRATEGIES)
+async def test_many_simultaneous_cancellations_of_one_order_refund_exactly_once(
+    sessionmaker: async_sessionmaker[AsyncSession], strategy: LockStrategy
+) -> None:
+    """Twenty cancel requests for the same confirmed order, all at once. The order lock lets
+    one through; the rest find it CANCELLED. One refund, one return of the stock."""
+    gateway = RecordingPaymentGateway()
+    orders, _ = _services(sessionmaker, strategy, gateway)
+    product = await seed_product(sessionmaker, "A", stock=10)
+    placed = await orders.place_order([OrderLine(product, 4)])
+
+    async with asyncio.timeout(60):
+        results = await asyncio.gather(
+            *(orders.cancel_order(placed.order.id) for _ in range(20)), return_exceptions=True
+        )
+
+    winners = [r for r in results if isinstance(r, OrderDetails)]
+    assert len(winners) == 1
+    assert all(isinstance(r, OrderNotCancellableError) for r in results if r not in winners)
+    assert gateway.refunds == [(placed.order.id, placed.total)]  # one refund, of the full amount
+    report = await stock_report(sessionmaker, product)
+    assert report.stock == report.ledger == report.expected == 10  # given back once, not 20 times
