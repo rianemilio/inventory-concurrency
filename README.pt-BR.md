@@ -107,7 +107,7 @@ intactos quando o preço de um produto muda depois.
 ```mermaid
 erDiagram
     products ||--o{ order_items : "vendido em"
-    orders ||--|{ order_items : contem
+    orders ||--|{ order_items : "contém"
     products ||--o{ stock_movements : "ledger de"
     orders |o--o{ stock_movements : "causado por"
     products {
@@ -116,7 +116,7 @@ erDiagram
         varchar name
         numeric price "CHECK >= 0"
         int available_quantity "CHECK >= 0"
-        int version "incrementada a cada mudanca de estoque"
+        int version "incrementada a cada mudança de estoque"
         bool active "soft delete"
     }
     orders {
@@ -130,7 +130,7 @@ erDiagram
         bigint order_id PK
         bigint product_id PK
         int quantity "CHECK > 0"
-        numeric unit_price "preco congelado"
+        numeric unit_price "preço congelado"
     }
     stock_movements {
         bigint id PK
