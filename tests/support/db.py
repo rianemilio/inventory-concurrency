@@ -85,8 +85,8 @@ async def place_concurrently(
         )
 
 
-def failures(results: Sequence[PlaceResult]) -> list[OrderFailedError]:
-    """The OrderFailedError results; anything else that is an exception is re-raised."""
+def failures(results: Sequence[object]) -> list[OrderFailedError]:
+    """The OrderFailedError results; any other exception is re-raised so it fails the test."""
     found: list[OrderFailedError] = []
     for result in results:
         if isinstance(result, OrderFailedError):
@@ -118,3 +118,38 @@ async def insert_order(
             for product_id, quantity in lines
         )
         return order.id
+
+
+@dataclass(frozen=True, slots=True)
+class StockReport:
+    stock: int  # products.available_quantity
+    ledger: int  # SUM of every movement's delta
+    expected: int  # incoming stock minus the quantity of CONFIRMED orders, from other tables
+
+
+async def stock_report(
+    sessionmaker: async_sessionmaker[AsyncSession], product_id: int
+) -> StockReport:
+    """Three independent ways to arrive at the same number. If they ever disagree, a
+    concurrent path lost or duplicated an update."""
+    async with sessionmaker() as session:
+        stock = await session.scalar(
+            select(Product.available_quantity).where(Product.id == product_id)
+        )
+        ledger = await session.scalar(
+            select(func.coalesce(func.sum(StockMovement.delta), 0)).where(
+                StockMovement.product_id == product_id
+            )
+        )
+        incoming = await session.scalar(
+            select(func.coalesce(func.sum(StockMovement.delta), 0)).where(
+                StockMovement.product_id == product_id,
+                StockMovement.reason.in_([MovementReason.INITIAL, MovementReason.RESTOCK]),
+            )
+        )
+        sold = await session.scalar(
+            select(func.coalesce(func.sum(OrderItem.quantity), 0))
+            .join(Order, Order.id == OrderItem.order_id)
+            .where(OrderItem.product_id == product_id, Order.status == OrderStatus.CONFIRMED)
+        )
+    return StockReport(stock or 0, int(ledger or 0), int(incoming or 0) - int(sold or 0))
