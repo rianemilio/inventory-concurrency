@@ -99,8 +99,8 @@ class OrderService:
             except (InsufficientStockError, OptimisticConflictError, PaymentFailedError) as exc:
                 # Tx2 was rolled back by now: no stock was taken, no movement was written.
                 # OptimisticConflictError only reaches this point after retries ran out.
-                await self._mark_failed(order_id, str(exc))
                 product_id = None if isinstance(exc, PaymentFailedError) else exc.product_id
+                await self._mark_failed(order_id, str(exc), product_id)
                 logger.warning(
                     "order failed",
                     extra={"reason": str(exc), "product_id": product_id},
@@ -198,13 +198,17 @@ class OrderService:
                 )
             order.status = OrderStatus.CANCELLED
 
-    async def _mark_failed(self, order_id: int, reason: str) -> None:
+    async def _mark_failed(self, order_id: int, reason: str, product_id: int | None = None) -> None:
         """Tx3. The status guard means we never overwrite an order that is no longer PENDING."""
         async with self._sessionmaker() as session, session.begin():
             await session.execute(
                 update(Order)
                 .where(Order.id == order_id, Order.status == OrderStatus.PENDING)
-                .values(status=OrderStatus.FAILED, failure_reason=reason)
+                .values(
+                    status=OrderStatus.FAILED,
+                    failure_reason=reason,
+                    failure_product_id=product_id,
+                )
             )
 
 

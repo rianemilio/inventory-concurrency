@@ -71,6 +71,11 @@ class Order(Base):
         )
     )
     failure_reason: Mapped[str | None] = mapped_column(String(500))
+    # The product that made the order fail, when one did (not enough stock). Kept so that the
+    # failure can be reported again later, for example when a request is replayed.
+    failure_product_id: Mapped[int | None] = mapped_column(
+        ForeignKey("products.id", ondelete="SET NULL")
+    )
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now()

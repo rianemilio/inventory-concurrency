@@ -67,6 +67,7 @@ async def test_successful_order_is_confirmed_and_debits_stock(
     body = response.json()
     assert body["status"] == "CONFIRMED"
     assert body["failure_reason"] is None
+    assert body["failure_product_id"] is None
     assert Decimal(body["total"]) == Decimal("35.00")
     assert [(i["product_id"], i["quantity"], i["unit_price"]) for i in body["items"]] == [
         (a, 3, "10.00"),
@@ -159,6 +160,7 @@ async def test_failed_order_is_recorded_and_queryable(client: AsyncClient) -> No
     assert fetched.status_code == 200
     assert fetched.json()["status"] == "FAILED"
     assert fetched.json()["failure_reason"] == failed["reason"]
+    assert fetched.json()["failure_product_id"] == a  # which product ran out is kept
     assert fetched.json()["items"][0]["quantity"] == 5  # what the client asked for is kept
 
 
@@ -175,6 +177,8 @@ async def test_payment_failure_rolls_back_the_whole_reservation(
     assert body["status"] == "FAILED"
     assert "card declined" in body["reason"]
     assert body["product_id"] is None
+    # A payment failure has no culprit product, and a stored failure says so too.
+    assert (await client.get(f"/orders/{body['order_id']}")).json()["failure_product_id"] is None
     assert await _stock(session, a) == 10
     assert await _stock(session, b) == 10
     assert await _count(session, StockMovement) == 2  # only the two INITIAL ones

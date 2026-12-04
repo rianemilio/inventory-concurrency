@@ -32,6 +32,7 @@ class OrderRead(BaseModel):
     id: int
     status: OrderStatus
     failure_reason: str | None
+    failure_product_id: int | None
     created_at: datetime
     items: list[OrderItemOut]
     total: Decimal
@@ -43,6 +44,7 @@ class OrderRead(BaseModel):
             id=order.id,
             status=order.status,
             failure_reason=order.failure_reason,
+            failure_product_id=order.failure_product_id,
             created_at=order.created_at,
             items=[
                 OrderItemOut(product_id=i.product_id, quantity=i.quantity, unit_price=i.unit_price)
