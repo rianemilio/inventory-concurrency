@@ -14,6 +14,7 @@ How the stock rows are protected is delegated to a StockReserver strategy (app/s
 Tx2 is wrapped in a retry: if it loses a race it is re-run from scratch.
 """
 
+import logging
 from collections.abc import Sequence
 from dataclasses import dataclass
 from decimal import Decimal
@@ -34,8 +35,11 @@ from app.domain.errors import (
     PaymentFailedError,
 )
 from app.domain.models import Order, OrderItem, Product
+from app.logging import bind_order
 from app.payment.gateway import PaymentGateway
 from app.stock.base import StockReserver
+
+logger = logging.getLogger(__name__)
 
 type Sessionmaker = async_sessionmaker[AsyncSession]
 
@@ -87,26 +91,36 @@ class OrderService:
     async def place_order(self, lines: Sequence[OrderLine]) -> OrderDetails:
         validate_lines(lines)
         order_id = await self._create_pending(lines)
-        try:
-            # Each attempt is a brand-new Tx2: a conflict rolls everything back first.
-            await retry_async(lambda: self._confirm(order_id), self._retry)
-        except (InsufficientStockError, OptimisticConflictError, PaymentFailedError) as exc:
-            # Tx2 was rolled back by now: no stock was taken, no movement was written.
-            # OptimisticConflictError only reaches this point after retries ran out.
-            await self._mark_failed(order_id, str(exc))
-            product_id = None if isinstance(exc, PaymentFailedError) else exc.product_id
-            raise OrderFailedError(order_id, str(exc), product_id) from exc
-        except OrderNotPendingError:
-            raise  # someone else already decided this order; do not overwrite their outcome
-        except Exception:
-            # Unexpected failure (e.g. database error): do not leave the order PENDING forever.
-            await self._mark_failed(order_id, "Internal error while processing the order")
-            raise
+        with bind_order(order_id):  # every log line below carries the order id
+            logger.info("order created", extra={"items": len(lines)})
+            try:
+                # Each attempt is a brand-new Tx2: a conflict rolls everything back first.
+                await retry_async(lambda: self._confirm(order_id), self._retry)
+            except (InsufficientStockError, OptimisticConflictError, PaymentFailedError) as exc:
+                # Tx2 was rolled back by now: no stock was taken, no movement was written.
+                # OptimisticConflictError only reaches this point after retries ran out.
+                await self._mark_failed(order_id, str(exc))
+                product_id = None if isinstance(exc, PaymentFailedError) else exc.product_id
+                logger.warning(
+                    "order failed",
+                    extra={"reason": str(exc), "product_id": product_id},
+                )
+                raise OrderFailedError(order_id, str(exc), product_id) from exc
+            except OrderNotPendingError:
+                raise  # someone else already decided this order; do not overwrite their outcome
+            except Exception:
+                # Unexpected failure (e.g. database error): do not leave the order PENDING.
+                logger.exception("order processing crashed")
+                await self._mark_failed(order_id, "Internal error while processing the order")
+                raise
+            logger.info("order confirmed")
         return await self.get_order(order_id)
 
     async def cancel_order(self, order_id: int) -> OrderDetails:
         """PENDING: only the status changes. CONFIRMED: the stock goes back as well."""
-        await retry_async(lambda: self._cancel(order_id), self._retry)
+        with bind_order(order_id):
+            await retry_async(lambda: self._cancel(order_id), self._retry)
+            logger.info("order cancelled")
         return await self.get_order(order_id)
 
     async def get_order(self, order_id: int) -> OrderDetails:

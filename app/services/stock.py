@@ -1,3 +1,4 @@
+import logging
 from collections.abc import Sequence
 
 from sqlalchemy import select
@@ -7,6 +8,8 @@ from app.db.retry import RetryPolicy, retry_async
 from app.domain.models import Product, StockMovement
 from app.services.products import get_product
 from app.stock.base import StockReserver
+
+logger = logging.getLogger(__name__)
 
 
 class StockService:
@@ -35,7 +38,9 @@ class StockService:
                     .execution_options(populate_existing=True)
                 ) or await get_product(session, product_id)
 
-        return await retry_async(attempt, self._retry)
+        product = await retry_async(attempt, self._retry)
+        logger.info("stock restocked", extra={"product_id": product_id, "quantity": quantity})
+        return product
 
     async def movements(
         self, product_id: int, *, limit: int = 50, offset: int = 0
