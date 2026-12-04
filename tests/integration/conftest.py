@@ -4,11 +4,11 @@ from collections.abc import AsyncIterator
 import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.config import Settings
 from app.main import create_app
+from tests.support.db import truncate_all
 
 # Integration tests run against a real PostgreSQL (never SQLite: lock behavior differs).
 # Locally this is the `db_test` service from docker-compose (port 5433).
@@ -45,10 +45,7 @@ async def client(app: FastAPI) -> AsyncIterator[AsyncClient]:
 @pytest.fixture(autouse=True)
 async def clean_database(app: FastAPI) -> None:
     """Every test starts from empty tables (ids restart too, so tests are order-independent)."""
-    async with app.state.engine.begin() as conn:
-        await conn.execute(
-            text("TRUNCATE stock_movements, order_items, orders, products RESTART IDENTITY CASCADE")
-        )
+    await truncate_all(app.state.engine)
 
 
 @pytest.fixture

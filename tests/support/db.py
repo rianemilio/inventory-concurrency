@@ -1,0 +1,96 @@
+"""Database helpers shared by integration and concurrency tests."""
+
+import asyncio
+from collections.abc import Sequence
+from dataclasses import dataclass
+from decimal import Decimal
+
+from sqlalchemy import func, select, text
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
+
+from app.domain.enums import MovementReason, OrderStatus
+from app.domain.errors import OrderFailedError
+from app.domain.models import Order, Product, StockMovement
+from app.services.orders import OrderDetails, OrderLine, OrderService
+from app.services.products import create_product
+
+
+async def truncate_all(engine: AsyncEngine) -> None:
+    async with engine.begin() as conn:
+        await conn.execute(
+            text("TRUNCATE stock_movements, order_items, orders, products RESTART IDENTITY CASCADE")
+        )
+
+
+async def seed_product(sessionmaker: async_sessionmaker[AsyncSession], sku: str, stock: int) -> int:
+    async with sessionmaker() as session:
+        product = await create_product(
+            session, sku=sku, name=sku, price=Decimal("10.00"), initial_quantity=stock
+        )
+        return product.id
+
+
+@dataclass(frozen=True, slots=True)
+class Outcome:
+    """What the database says after a burst of orders."""
+
+    confirmed: int
+    failed: int
+    pending: int
+    stock: int
+    ledger: int  # SUM(delta) of the product's movements: must equal `stock`
+    order_movements: int
+
+
+async def outcome(sessionmaker: async_sessionmaker[AsyncSession], product_id: int) -> Outcome:
+    async with sessionmaker() as session:
+        by_status = await session.execute(select(Order.status, func.count()).group_by(Order.status))
+        counts = {row[0]: row[1] for row in by_status}
+        stock = await session.scalar(
+            select(Product.available_quantity).where(Product.id == product_id)
+        )
+        ledger = await session.scalar(
+            select(func.coalesce(func.sum(StockMovement.delta), 0)).where(
+                StockMovement.product_id == product_id
+            )
+        )
+        order_movements = await session.scalar(
+            select(func.count())
+            .select_from(StockMovement)
+            .where(
+                StockMovement.product_id == product_id,
+                StockMovement.reason == MovementReason.ORDER,
+            )
+        )
+    return Outcome(
+        confirmed=counts.get(OrderStatus.CONFIRMED, 0),
+        failed=counts.get(OrderStatus.FAILED, 0),
+        pending=counts.get(OrderStatus.PENDING, 0),
+        stock=stock or 0,
+        ledger=int(ledger or 0),
+        order_movements=order_movements or 0,
+    )
+
+
+type PlaceResult = OrderDetails | BaseException
+
+
+async def place_concurrently(
+    service: OrderService, orders: Sequence[Sequence[OrderLine]], time_limit: float = 60
+) -> list[PlaceResult]:
+    """Fire all orders at once. The time limit turns a deadlock into a failure, not a hang."""
+    async with asyncio.timeout(time_limit):
+        return await asyncio.gather(
+            *(service.place_order(lines) for lines in orders), return_exceptions=True
+        )
+
+
+def failures(results: Sequence[PlaceResult]) -> list[OrderFailedError]:
+    """The OrderFailedError results; anything else that is an exception is re-raised."""
+    found: list[OrderFailedError] = []
+    for result in results:
+        if isinstance(result, OrderFailedError):
+            found.append(result)
+        elif isinstance(result, BaseException):
+            raise result
+    return found
