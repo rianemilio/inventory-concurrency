@@ -11,13 +11,13 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.config import LockStrategy
 from app.db.retry import RetryPolicy
+from app.demo.naive import NaiveStockReserver
 from app.domain.errors import OrderFailedError
 from app.payment.gateway import FakePaymentGateway
 from app.services.orders import OrderLine, OrderService
 from app.stock import build_reserver
 from app.stock.base import StockReserver
 from tests.support.db import failures, outcome, place_concurrently, seed_product
-from tests.support.naive_reserver import NaiveStockReserver
 
 STRATEGIES: list[LockStrategy] = ["pessimistic", "optimistic"]
 RETRY_LOGGER = "app.db.retry"

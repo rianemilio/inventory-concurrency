@@ -10,7 +10,8 @@ from app.domain.models import OrderItem, Product, StockMovement
 
 
 class NaiveStockReserver:
-    """The bug this project exists to prevent. FOR TESTS ONLY, never wired into the app.
+    """The bug this project exists to prevent. For tests and the demo page only: it is not
+    a LOCK_STRATEGY and build_reserver never returns it.
 
     read-check-write with no lock and no version, writing an *absolute* value computed from
     a possibly stale read. The pause makes the race window wide enough to hit every time.
