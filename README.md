@@ -19,7 +19,7 @@ show how to prevent that, how to prove it with real concurrent tests, and what e
 solution costs.
 
 The repository includes the *bug itself* as a control experiment
-(`tests/support/naive_reserver.py`, never wired into the app): the same concurrency test
+(`app/demo/naive.py`, not selectable through `LOCK_STRATEGY`): the same concurrency test
 that passes for both strategies fails for the naive one by confirming more orders than
 there were units.
 
@@ -195,6 +195,27 @@ What to take from it:
   locks are held, and almost every `UPDATE` succeeds on the first try. This benchmark
   deliberately measures the opposite, the hardest case.
 
+## Demo page
+
+A single page (plain HTML and JavaScript, no build step) to watch the race happen instead
+of reading about it:
+
+```bash
+ENABLE_DEMO=true make run        # then open http://localhost:8000/demo
+```
+
+Pick a strategy, the initial stock and the number of simultaneous orders (default: 100
+orders for 10 units), and press **Run**, or **Compare all three** to run them one after the
+other. Each run appends a row with the confirmed and failed counts, the time, the retries
+and a verdict. With the pessimistic and optimistic strategies you get exactly 10 confirmed
+orders and a consistent ledger; with the **naive** one you get far more than 10 confirmed
+orders for 10 units, and the ledger no longer explains the stock.
+
+It is meant for local demonstrations only: it is off unless `ENABLE_DEMO=true`, runs one
+burst at a time, caps a burst at 150 orders, and each run creates a temporary product and
+deletes it (and its orders) afterwards. The same runner (`app/demo/runner.py`) powers
+`make bench`.
+
 ## Tests
 
 ```bash
@@ -225,6 +246,7 @@ Environment variables (or a `.env` file, see `.env.example`):
 | `MAX_RETRIES` | 20 | Extra attempts after a transient conflict |
 | `RETRY_BASE_DELAY_MS` | 5 | Backoff base (doubles each retry, capped at 250 ms) |
 | `LOG_LEVEL`, `LOG_FORMAT` | `INFO`, `json` | `json` or `text` |
+| `ENABLE_DEMO` | `false` | Serve `/demo` and `POST /demo/run` (local demonstrations only) |
 
 ## Observability
 
@@ -243,9 +265,10 @@ app/
   services/   OrderService (Tx1/Tx2/Tx3, cancel), StockService (restock, history), products
   stock/      StockReserver interface, pessimistic and optimistic strategies
   payment/    PaymentGateway interface and a fake implementation
+  demo/       burst runner, the naive strategy and the demo page (ENABLE_DEMO)
   db/         engine and sessions, retry with backoff
 migrations/   Alembic
-scripts/      benchmark
+scripts/      benchmark (uses the demo runner)
 tests/        unit, integration, concurrency, support
 ```
 

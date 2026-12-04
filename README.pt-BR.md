@@ -18,7 +18,7 @@ errado: a loja vendeu estoque que não tinha. Este projeto existe para mostrar c
 isso, como provar com testes de concorrência reais e quanto cada solução custa.
 
 O repositório inclui o *próprio bug* como experimento de controle
-(`tests/support/naive_reserver.py`, nunca ligado à aplicação): o mesmo teste de concorrência
+(`app/demo/naive.py`, não selecionável por `LOCK_STRATEGY`): o mesmo teste de concorrência
 que passa nas duas estratégias falha para a ingênua, porque ela confirma mais pedidos do que
 havia unidades.
 
@@ -195,6 +195,27 @@ O que tirar disso:
   em cada): nenhum lock é segurado e quase todo `UPDATE` funciona de primeira. Este benchmark
   mede de propósito o oposto, o caso mais difícil.
 
+## Página de demonstração
+
+Uma única página (HTML e JavaScript puros, sem build) para ver a corrida acontecer em vez de
+só ler sobre ela:
+
+```bash
+ENABLE_DEMO=true make run        # depois abra http://localhost:8000/demo
+```
+
+Escolha a estratégia, o estoque inicial e o número de pedidos simultâneos (padrão: 100
+pedidos para 10 unidades) e aperte **Run**, ou **Compare all three** para rodar as três em
+sequência. Cada execução acrescenta uma linha com as contagens de confirmados e falhos, o
+tempo, os retries e um veredito. Com a pessimista e a otimista você obtém exatamente 10
+pedidos confirmados e um ledger consistente; com a **ingênua** você obtém bem mais de 10
+confirmados para 10 unidades, e o ledger deixa de explicar o estoque.
+
+É só para demonstrações locais: fica desligada a menos que `ENABLE_DEMO=true`, roda uma
+rajada por vez, limita a rajada a 150 pedidos, e cada execução cria um produto temporário e
+apaga ele (e os pedidos dele) no final. O mesmo runner (`app/demo/runner.py`) alimenta o
+`make bench`.
+
 ## Testes
 
 ```bash
@@ -226,6 +247,7 @@ Variáveis de ambiente (ou um arquivo `.env`, veja `.env.example`):
 | `MAX_RETRIES` | 20 | Tentativas extras depois de um conflito transitório |
 | `RETRY_BASE_DELAY_MS` | 5 | Base do backoff (dobra a cada retry, limitado a 250 ms) |
 | `LOG_LEVEL`, `LOG_FORMAT` | `INFO`, `json` | `json` ou `text` |
+| `ENABLE_DEMO` | `false` | Serve `/demo` e `POST /demo/run` (só para demonstrações locais) |
 
 ## Observabilidade
 
@@ -243,9 +265,10 @@ app/
   services/   OrderService (Tx1/Tx2/Tx3, cancelamento), StockService (restock, histórico), produtos
   stock/      interface StockReserver, estratégias pessimista e otimista
   payment/    interface PaymentGateway e uma implementação simulada
+  demo/       runner de rajadas, a estratégia ingênua e a página de demonstração (ENABLE_DEMO)
   db/         engine e sessões, retry com backoff
 migrations/   Alembic
-scripts/      benchmark
+scripts/      benchmark (usa o runner da demo)
 tests/        unit, integration, concurrency, support
 ```
 
