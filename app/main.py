@@ -1,3 +1,5 @@
+import asyncio
+import logging
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 
@@ -8,6 +10,7 @@ from app.api.errors import register_exception_handlers
 from app.api.middleware import register_middleware
 from app.config import Settings
 from app.db.session import build_engine, build_sessionmaker
+from app.demo import router as demo
 from app.logging import configure_logging
 from app.payment.gateway import FakePaymentGateway, PaymentGateway
 from app.stock import StockReserver, build_reserver
@@ -41,4 +44,8 @@ def create_app(
     app.include_router(health.router)
     app.include_router(products.router)
     app.include_router(orders.router)
+    if settings.enable_demo:
+        app.state.demo_lock = asyncio.Lock()
+        app.include_router(demo.router)
+        logging.getLogger(__name__).warning("demo endpoints enabled at /demo")
     return app

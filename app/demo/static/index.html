@@ -1,0 +1,156 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Estoque: concurrency demo</title>
+<style>
+  :root { color-scheme: light dark; --ok: #1a7f37; --bad: #cf222e; --muted: #6e7781; }
+  body { font: 16px/1.5 system-ui, sans-serif; max-width: 62rem; margin: 2rem auto; padding: 0 1rem; }
+  h1 { margin-bottom: .25rem; }
+  .banner { border: 1px solid var(--muted); border-left: 4px solid #bf8700; padding: .5rem .75rem;
+            border-radius: 4px; margin: 1rem 0; }
+  form { display: flex; flex-wrap: wrap; gap: 1rem; align-items: end; margin: 1.5rem 0 .5rem; }
+  label { display: flex; flex-direction: column; gap: .25rem; font-weight: 600; }
+  input, select, button { font: inherit; padding: .4rem .6rem; }
+  button { cursor: pointer; }
+  button:disabled { cursor: progress; opacity: .6; }
+  #status { min-height: 1.5rem; color: var(--muted); }
+  #status.error { color: var(--bad); }
+  dl { display: grid; grid-template-columns: max-content 1fr; gap: .25rem 1rem; }
+  dt { font-weight: 600; }
+  dd { margin: 0; }
+  .table-wrap { overflow-x: auto; }
+  table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; }
+  th, td { border-bottom: 1px solid var(--muted); padding: .35rem .6rem; text-align: right; white-space: nowrap; }
+  th:first-child, td:first-child { text-align: left; }
+  .ok { color: var(--ok); font-weight: 600; }
+  .bad { color: var(--bad); font-weight: 600; }
+</style>
+</head>
+<body>
+<h1>Concurrency demo</h1>
+<p>Fires N orders of one unit at the same time on a product with a fixed stock, then checks
+what the database says.</p>
+
+<div class="banner" role="note">
+  <strong>Demo mode.</strong> Each run creates a temporary product and deletes it afterwards.
+  Enabled with <code>ENABLE_DEMO=true</code>; never turn it on in production.
+</div>
+
+<form id="form">
+  <label>Strategy
+    <select name="strategy">
+      <option value="pessimistic">pessimistic (row locks)</option>
+      <option value="optimistic">optimistic (version check + retry)</option>
+      <option value="naive">naive (the bug)</option>
+    </select>
+  </label>
+  <label>Initial stock
+    <input name="stock" type="number" min="1" max="100000" value="10" required>
+  </label>
+  <label>Simultaneous orders
+    <input name="orders" type="number" min="1" max="150" value="100" required>
+  </label>
+  <button type="submit" id="run">Run</button>
+  <button type="button" id="all">Compare all three</button>
+</form>
+<div id="status" role="status" aria-live="polite"></div>
+
+<dl>
+  <dt>pessimistic</dt><dd>locks the product row; orders queue, never collide.</dd>
+  <dt>optimistic</dt><dd>no locks; a version check detects collisions and the loser retries.</dd>
+  <dt>naive</dt><dd>reads, pauses, writes an absolute value: orders overwrite each other. Expect more confirmed orders than units, and a ledger that no longer explains the stock.</dd>
+</dl>
+
+<div class="table-wrap">
+<table>
+  <caption style="text-align:left;color:var(--muted)">Results, newest first</caption>
+  <thead>
+    <tr>
+      <th scope="col">Strategy</th><th scope="col">Stock</th><th scope="col">Orders</th>
+      <th scope="col">Time</th><th scope="col">Confirmed</th><th scope="col">No stock</th>
+      <th scope="col">Contention</th><th scope="col">Retries</th>
+      <th scope="col">Final stock</th><th scope="col">Ledger</th><th scope="col">Result</th>
+    </tr>
+  </thead>
+  <tbody id="results"></tbody>
+</table>
+</div>
+
+<script>
+const form = document.getElementById("form");
+const statusEl = document.getElementById("status");
+const results = document.getElementById("results");
+const buttons = [document.getElementById("run"), document.getElementById("all")];
+
+function setBusy(busy, message = "", isError = false) {
+  buttons.forEach((b) => (b.disabled = busy));
+  statusEl.textContent = message;
+  statusEl.className = isError ? "error" : "";
+}
+
+async function runOnce(strategy) {
+  const data = new FormData(form);
+  const response = await fetch("/demo/run", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      strategy,
+      stock: Number(data.get("stock")),
+      orders: Number(data.get("orders")),
+    }),
+  });
+  const body = await response.json();
+  if (!response.ok) {
+    const detail = Array.isArray(body.detail) ? body.detail.map((d) => d.msg).join("; ") : body.detail;
+    throw new Error(detail || `HTTP ${response.status}`);
+  }
+  return body;
+}
+
+function addRow(r) {
+  const tr = document.createElement("tr");
+  let verdict;
+  if (r.oversold) verdict = ["bad", `✗ oversold (${r.confirmed} confirmed for ${r.stock} units)`];
+  else if (!r.invariant_ok) verdict = ["bad", "✗ stock does not match the ledger"];
+  else if (r.errors > 0) verdict = ["bad", `✗ ${r.errors} unexpected errors`];
+  else verdict = ["ok", "✓ consistent"];
+  const cells = [
+    r.strategy, r.stock, r.orders, `${Math.round(r.seconds * 1000)} ms`, r.confirmed,
+    r.no_stock, r.contention, r.retries, r.final_stock, r.ledger,
+  ];
+  cells.forEach((value) => {
+    const td = document.createElement("td");
+    td.textContent = value;
+    tr.appendChild(td);
+  });
+  const td = document.createElement("td");
+  td.textContent = verdict[1];
+  td.className = verdict[0];
+  tr.appendChild(td);
+  results.prepend(tr);
+}
+
+async function run(strategies) {
+  try {
+    for (const strategy of strategies) {
+      setBusy(true, `Running ${strategy}…`);
+      addRow(await runOnce(strategy));
+    }
+    setBusy(false, "Done.");
+  } catch (error) {
+    setBusy(false, error.message, true);
+  }
+}
+
+form.addEventListener("submit", (event) => {
+  event.preventDefault();
+  run([new FormData(form).get("strategy")]);
+});
+document.getElementById("all").addEventListener("click", () => {
+  if (form.reportValidity()) run(["pessimistic", "optimistic", "naive"]);
+});
+</script>
+</body>
+</html>
