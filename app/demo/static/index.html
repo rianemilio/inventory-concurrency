@@ -4,9 +4,11 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Estoque: concurrency demo</title>
+<link rel="icon" href="data:,">
 <style>
-  :root { color-scheme: light dark; --ok: #1a7f37; --bad: #cf222e; --muted: #6e7781; }
-  body { font: 16px/1.5 system-ui, sans-serif; max-width: 62rem; margin: 2rem auto; padding: 0 1rem; }
+  :root { color-scheme: light dark; --ok: #1a7f37; --bad: #cf222e; --warn: #9a6700; --muted: #6e7781; }
+  @media (prefers-color-scheme: dark) { :root { --ok: #3fb950; --bad: #ff7b72; --warn: #d29922; --muted: #8b949e; } }
+  body { font: 16px/1.5 system-ui, sans-serif; max-width: 76rem; margin: 2rem auto; padding: 0 1rem; }
   h1 { margin-bottom: .25rem; }
   .banner { border: 1px solid var(--muted); border-left: 4px solid #bf8700; padding: .5rem .75rem;
             border-radius: 4px; margin: 1rem 0; }
@@ -22,10 +24,15 @@
   dd { margin: 0; }
   .table-wrap { overflow-x: auto; }
   table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; }
-  th, td { border-bottom: 1px solid var(--muted); padding: .35rem .6rem; text-align: right; white-space: nowrap; }
+  th, td { border-bottom: 1px solid var(--muted); padding: .4rem .5rem; text-align: right; white-space: nowrap; }
+  th { white-space: normal; vertical-align: bottom; }  /* headers may wrap; numbers never do */
   th:first-child, td:first-child { text-align: left; }
+  /* The verdict is text, not a number: left-aligned (a right-aligned long text pushes the
+     short ones of the other rows off the edge). */
+  th:last-child, td:last-child { text-align: left; }
   .ok { color: var(--ok); font-weight: 600; }
   .bad { color: var(--bad); font-weight: 600; }
+  .warn { color: var(--warn); font-weight: 600; }
 </style>
 </head>
 <body>
@@ -60,7 +67,8 @@ what the database says.</p>
 <dl>
   <dt>pessimistic</dt><dd>locks the product row; orders queue, never collide.</dd>
   <dt>optimistic</dt><dd>no locks; a version check detects collisions and the loser retries.</dd>
-  <dt>naive</dt><dd>reads, pauses, writes an absolute value: orders overwrite each other. Expect more confirmed orders than units, and a ledger that no longer explains the stock.</dd>
+  <dt>naive</dt><dd>reads, pauses, writes an absolute value: orders overwrite each other. Expect more confirmed orders than units, and a ledger that no longer explains the stock. It sleeps 50 ms inside every order to widen the race window, so its time is not comparable with the others.</dd>
+  <dt>verdict</dt><dd><em>oversold by N</em>: N more orders were confirmed than there were units. <em>ledger mismatch</em>: the stock does not equal the sum of the movements. <em>lost to contention</em> (optimistic only): the stock is still consistent, but those orders ran out of retries and failed although units were available; <code>MAX_RETRIES</code> trades lost orders for time.</dd>
 </dl>
 
 <div class="table-wrap">
@@ -112,9 +120,10 @@ async function runOnce(strategy) {
 function addRow(r) {
   const tr = document.createElement("tr");
   let verdict;
-  if (r.oversold) verdict = ["bad", `✗ oversold (${r.confirmed} confirmed for ${r.stock} units)`];
-  else if (!r.invariant_ok) verdict = ["bad", "✗ stock does not match the ledger"];
-  else if (r.errors > 0) verdict = ["bad", `✗ ${r.errors} unexpected errors`];
+  if (r.oversold) verdict = ["bad", `✗ oversold by ${r.confirmed - r.stock}`];
+  else if (!r.invariant_ok) verdict = ["bad", "✗ ledger mismatch"];
+  else if (r.errors > 0) verdict = ["bad", `✗ ${r.errors} errors`];
+  else if (r.contention > 0) verdict = ["warn", `⚠ consistent, ${r.contention} lost to contention`];
   else verdict = ["ok", "✓ consistent"];
   const cells = [
     r.strategy, r.stock, r.orders, `${Math.round(r.seconds * 1000)} ms`, r.confirmed,
